@@ -28,12 +28,12 @@ A 2xx response without a body SHALL be read as `{}`: `GpeopleNoResponse` ignores
 
 #### Scenario: A photo deletion answered without a body
 
-- **WHEN** `GpeopleContactPhotoDelete` receives a 200 with an empty body
+- **WHEN** `gpeople_contact_photo_delete` receives a 200 with an empty body
 - **THEN** it completes with a response whose `person` is `None`
 
 ### Requirement: An unknown listing total reads as none
 
-`total_items` on `GpeopleContactGroupsListResponse` and `GpeopleConnectionsListResponse` SHALL read a value outside `u32` (the `-1` People answers on a sync-token listing) as `None` rather than fail the page. The field stays `Option<u32>`.
+`total_items` on `GpeopleContactGroupListResponse` and `GpeopleConnectionListResponse` SHALL read a value outside `u32` (the `-1` People answers on a sync-token listing) as `None` rather than fail the page. The field stays `Option<u32>`.
 
 #### Scenario: A sync-token listing
 
