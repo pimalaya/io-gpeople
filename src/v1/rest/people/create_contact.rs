@@ -2,65 +2,50 @@
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/createContact>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::{
-        query::{to_field_mask, to_field_pairs},
-        rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
-        send::{GPEOPLE_API_BASE, GpeopleSend, GpeopleSendError, GpeopleSendOutput},
-    },
+use crate::v1::{
+    query::{to_field_mask, to_field_pairs},
+    rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request_json, gpeople_send},
 };
 
-/// People REST contact creation, from a whole person resource.
-pub struct GpeopleContactCreate {
-    send: GpeopleSend<GpeoplePerson>,
-}
+/// I/O-free coroutine creating a contact from a whole person resource
+/// (`people.createContact`).
+///
+/// `person_fields` is optional; when non-empty it controls which fields
+/// are populated on the returned person after creation. The person sent
+/// is never logged; the person the server returns is, at trace level.
+pub async fn gpeople_contact_create<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    person: &GpeoplePerson,
+    person_fields: &[GpeoplePersonField],
+    sources: &[GpeopleReadSourceType],
+) -> Result<GpeoplePerson, GpeopleSendError> {
+    debug!("prepare people contact for creation");
+    trace!("person_fields: {person_fields:?}");
+    trace!("sources: {sources:?}");
 
-impl GpeopleContactCreate {
-    /// Build a new contact creation coroutine.
-    ///
-    /// `person_fields` is optional; when non-empty it controls which fields
-    /// are populated on the returned person after creation.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        person: &GpeoplePerson,
-        person_fields: &[GpeoplePersonField],
-        sources: &[GpeopleReadSourceType],
-    ) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people contact for creation");
-        trace!("person: {person:?}");
-        trace!("person_fields: {person_fields:?}");
-        trace!("sources: {sources:?}");
+    let mut url = Url::parse(GPEOPLE_API_BASE)?.join("./people:createContact")?;
 
-        let mut url = Url::parse(GPEOPLE_API_BASE)?.join("./people:createContact")?;
-
-        {
-            let mut pairs = url.query_pairs_mut();
-            if !person_fields.is_empty() {
-                pairs.append_pair("personFields", &to_field_mask(person_fields));
-            }
-            pairs.extend_pairs(to_field_pairs("sources", sources));
+    {
+        let mut pairs = url.query_pairs_mut();
+        if !person_fields.is_empty() {
+            pairs.append_pair("personFields", &to_field_mask(person_fields));
         }
-
-        let send = GpeopleSend::post_json(auth, url, person)?;
-
-        Ok(Self { send })
+        pairs.extend_pairs(to_field_pairs("sources", sources));
     }
-}
 
-impl GpeopleCoroutine for GpeopleContactCreate {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeoplePerson>, GpeopleSendError>;
+    let request = gpeople_request_json(http_auth, "POST", url, person)?;
+    let out = gpeople_send(io, request).await?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people contact created");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
-    }
+    debug!("people contact created");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

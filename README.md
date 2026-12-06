@@ -2,11 +2,10 @@
 
 Google People API client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 feature-gated layers:
 
-- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible state machines containing the whole People API logic, usable anywhere
-- Mid-level **light client** (`std` feature): a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client** (a TLS feature, `rustls-ring` by default): the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole People API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host
+- **Client** (`client` feature for the trait pair, `std` feature, enabled by default, for the blocking client): the `GpeopleClient` and `GpeopleClientAsync` trait pair, every method a default over one `run`, and `GpeopleClientStd`, a blocking client keeping one connection per origin
 
 ## Table of contents
 
@@ -22,18 +21,16 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines with no sockets and no async runtime, resumable from any blocking, async or in-memory test harness (requires `client` feature, enabled by default).
+- **I/O-free coroutines**: plain `async fn`s with no socket, no async runtime and no forced I/O model; a host answers their HTTP requests with io-http's layer or an HTTP stack of its own (requires `client` feature, enabled by default).
 - **Contacts**: create, read, update and delete personal contacts, one at a time or in batches.
 - **Contact groups**: create, read, update and delete groups, and move contacts in and out of them.
 - **Other contacts**: list and search the contacts Google collects automatically, and copy one into your personal contacts.
 - **Directory**: list and search the people shared across a Google Workspace organisation.
 - **Contact photos**: upload and delete a contact's photo.
 - **Incremental sync**: enumerate once, then pull only what changed with a sync token.
-- **Light client**: a standard, blocking client wrapping a stream you opened yourself (requires `std` feature).
-- **Full client** with **TLS** support:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (requires `rustls-ring` feature, enabled by default)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (requires `rustls-aws` feature)
-  - [Native TLS](https://crates.io/crates/native-tls) (requires `native-tls` feature)
+- **vCard** (`vcard` feature): turn a person into a vCard and a vCard back into a person, keeping what People has no field for.
+- **Bearer-token authentication**: requests carry the `Authorization: Bearer` value you provide; minting and refreshing it stays under your control.
+- **Client**: a trait pair exposing one method per People REST method over any transport, with no std (`client` feature), and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O Google People is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gpeople/latest/features).

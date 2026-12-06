@@ -1,8 +1,3 @@
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
 //! End-to-end People API test.
 //!
 //! Exercises the whole CRUD surface (contacts, contact photos, contact
@@ -43,6 +38,9 @@
 //! Left out on purpose: copying an "Other contact" into the contacts,
 //! which moves an entry the run did not create, and the directory
 //! methods, which need the `directory.readonly` scope.
+//!
+//! The crate picks no TLS provider: the suite takes the one its
+//! dev-dependency on pimalaya-stream enables (`rustls-ring`).
 
 use core::fmt::Debug;
 
@@ -60,32 +58,25 @@ use base64_codec::codec::Base64Codec;
 #[cfg(feature = "vcard")]
 use io_gpeople::v1::rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS;
 use io_gpeople::v1::{
-    client::GpeopleClientStd,
+    client::{GpeopleClient, GpeopleClientStd},
     rest::{
-        contact_groups::{
-            GpeopleContactGroup, GpeopleGroupField, batch_get::GpeopleContactGroupsBatchGet,
-        },
-        other_contacts::list::GpeopleOtherContactsListParams,
+        contact_groups::{GpeopleContactGroup, GpeopleGroupField},
+        other_contacts::list::GpeopleOtherContactListParams,
         people::{
             GpeopleEmailAddress, GpeopleName, GpeoplePerson, GpeoplePersonField,
-            batch_create_contacts::GpeopleContactsBatchCreate,
-            batch_delete_contacts::GpeopleContactsBatchDelete,
-            batch_update_contacts::GpeopleContactsBatchUpdate,
-            connections::list::GpeopleConnectionsListParams,
-            delete_contact_photo::GpeopleContactPhotoDelete, get_batch_get::GpeoplePersonsBatchGet,
-            update_contact_photo::GpeopleContactPhotoUpdate,
+            connections::list::GpeopleConnectionListParams,
         },
     },
 };
 use io_oauth::{
-    client::Oauth20ClientStd,
+    client::{Oauth20Client, Oauth20ClientStd},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::tls::Tls;
-use secrecy::ExposeSecret;
+use pimalaya_stream::net::NetHost;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
 
@@ -181,14 +172,12 @@ fn vcard() {
                 .person;
             let created = client
                 .contact_create(&written, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                .expect("contact create")
-                .response;
+                .expect("contact create");
             leftovers.contacts.push(created.resource_name.clone());
 
             let fetched = client
                 .person_get(&created.resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                .expect("person get")
-                .response;
+                .expect("person get");
             assert_eq!(
                 fetched.stashed_uid().as_deref(),
                 Some(uid.as_str()),
@@ -231,8 +220,7 @@ fn vcard() {
 
             let updated = client
                 .contact_update(&update, &mask, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                .expect("contact update")
-                .response;
+                .expect("contact update");
 
             let reread = updated.to_vcard();
             let back = GpeoplePerson::from_vcard(&reread)
@@ -257,13 +245,12 @@ fn vcard() {
 /// Lists the contacts and the contact groups the account starts with.
 fn baseline(client: &mut GpeopleClientStd) {
     client
-        .connections_list(NAME_FIELDS, &GpeopleConnectionsListParams::default())
+        .connection_list(NAME_FIELDS, &GpeopleConnectionListParams::default())
         .expect("connections list");
 
     let groups = client
-        .contact_groups_list(&[], &Default::default())
-        .expect("contact groups list")
-        .response;
+        .contact_group_list(&[], &Default::default())
+        .expect("contact groups list");
     assert!(
         groups
             .contact_groups
@@ -275,6 +262,9 @@ fn baseline(client: &mut GpeopleClientStd) {
 
 /// Creates, reads, renames and batch-reads the test contact group, and
 /// returns its resource name.
+///
+/// A group may answer 404 for a moment after its creation, hence the
+/// polling of the first read.
 fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) -> String {
     let group = client
         .contact_group_create(
@@ -284,8 +274,7 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
             },
             &[],
         )
-        .expect("contact group create")
-        .response;
+        .expect("contact group create");
     let name = group.resource_name.clone();
     leftovers.group = Some(name.clone());
     assert_eq!(
@@ -294,13 +283,12 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
         "created group name mismatch"
     );
 
-    // NOTE: a group may answer 404 for a moment after its creation.
     let mut attempts = 0;
     let fetched = loop {
         attempts += 1;
 
         match client.contact_group_get(&name, None, &[]) {
-            Ok(out) => break out.response,
+            Ok(out) => break out,
             Err(_) if attempts < 10 => thread::sleep(Duration::from_secs(1)),
             Err(err) => panic!("contact group get: {err:?}"),
         }
@@ -320,21 +308,16 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
             &[GpeopleGroupField::Name],
             &[],
         )
-        .expect("contact group update")
-        .response;
+        .expect("contact group update");
     assert_eq!(
         renamed.name.as_deref(),
         Some(renamed_name.as_str()),
         "group rename not reflected"
     );
 
-    let coroutine =
-        GpeopleContactGroupsBatchGet::new(&client.auth, slice::from_ref(&name), None, &[])
-            .expect("contact groups batch get coroutine");
     let fetched = client
-        .run(coroutine)
-        .expect("contact groups batch get")
-        .response;
+        .contact_group_batch_get(slice::from_ref(&name), None, &[])
+        .expect("contact groups batch get");
     assert!(
         fetched.responses.iter().any(|response| response
             .contact_group
@@ -366,8 +349,7 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
             NAME_FIELDS,
             &[],
         )
-        .expect("contact create")
-        .response;
+        .expect("contact create");
     let name = contact.resource_name.clone();
     leftovers.contacts.push(name.clone());
     assert_eq!(
@@ -378,8 +360,7 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
 
     let fetched = client
         .person_get(&name, NAME_FIELDS, &[])
-        .expect("person get")
-        .response;
+        .expect("person get");
     assert_eq!(
         fetched.resource_name, name,
         "person get resource name mismatch"
@@ -399,8 +380,7 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
             NAME_FIELDS,
             &[],
         )
-        .expect("contact update")
-        .response;
+        .expect("contact update");
     assert_eq!(
         renamed.names[0].given_name.as_deref(),
         Some(renamed_name.as_str()),
@@ -415,9 +395,8 @@ fn membership(client: &mut GpeopleClientStd, group: &str, contact: &str) {
     let contact = [contact.to_owned()];
 
     let modified = client
-        .contact_group_members_modify(group, &contact, &[])
-        .expect("contact group members add")
-        .response;
+        .contact_group_member_modify(group, &contact, &[])
+        .expect("contact group members add");
     assert!(
         modified.not_found_resource_names.is_empty(),
         "contact should have been found when adding to the group"
@@ -425,52 +404,43 @@ fn membership(client: &mut GpeopleClientStd, group: &str, contact: &str) {
 
     let membership = client
         .contact_group_get(group, Some(10), &[])
-        .expect("contact group get members")
-        .response;
+        .expect("contact group get members");
     assert!(
         membership.member_resource_names.contains(&contact[0]),
         "group should carry the test contact after members modify"
     );
 
     client
-        .contact_group_members_modify(group, &[], &contact)
+        .contact_group_member_modify(group, &[], &contact)
         .expect("contact group members remove");
 }
 
 /// Uploads a photo for the test contact, then deletes it.
+///
+/// The person the delete answers, and the reads right after, may still
+/// carry the custom photo for a moment, hence the polling.
 fn photo(client: &mut GpeopleClientStd, contact: &str) {
     let mut photo = Vec::new();
     let clean = Base64Codec::default().decode_vec(PHOTO_BASE64.as_bytes(), &mut photo);
     assert!(clean, "the photo is base64");
     let fields = &[GpeoplePersonField::Photos];
 
-    let coroutine = GpeopleContactPhotoUpdate::new(&client.auth, contact, &photo, fields, &[])
-        .expect("contact photo update coroutine");
     let updated = client
-        .run(coroutine)
-        .expect("contact photo update")
-        .response;
+        .contact_photo_update(contact, &photo, fields, &[])
+        .expect("contact photo update");
     let person = updated.person.expect("the update returns the person");
     assert!(
         person.photos.iter().any(|p| p.default != Some(true)),
         "the contact carries a custom photo after the update"
     );
 
-    let coroutine = GpeopleContactPhotoDelete::new(&client.auth, contact, fields, &[])
-        .expect("contact photo delete coroutine");
     let deleted = client
-        .run(coroutine)
-        .expect("contact photo delete")
-        .response;
+        .contact_photo_delete(contact, fields, &[])
+        .expect("contact photo delete");
     assert!(deleted.person.is_some(), "the delete returns the person");
 
-    // NOTE: the person the delete answers, and the reads right after,
-    // may still carry the custom photo for a moment.
     for _ in 0..10 {
-        let person = client
-            .person_get(contact, fields, &[])
-            .expect("person get")
-            .response;
+        let person = client.person_get(contact, fields, &[]).expect("person get");
 
         if person.photos.iter().all(|p| p.default == Some(true)) {
             return;
@@ -489,14 +459,13 @@ fn photo(client: &mut GpeopleClientStd, contact: &str) {
 /// few seconds, hence the polling.
 fn search(client: &mut GpeopleClientStd, tag: &str, contact: &str) {
     client
-        .contacts_search("", NAME_FIELDS, Some(10), &[])
+        .contact_search("", NAME_FIELDS, Some(10), &[])
         .expect("contacts search warmup");
 
     for _ in 0..10 {
         let found = client
-            .contacts_search(tag, NAME_FIELDS, Some(10), &[])
-            .expect("contacts search")
-            .response;
+            .contact_search(tag, NAME_FIELDS, Some(10), &[])
+            .expect("contacts search");
 
         if found
             .results
@@ -526,12 +495,9 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
             ..Default::default()
         })
         .collect();
-    let coroutine = GpeopleContactsBatchCreate::new(&client.auth, &contacts, names, &[])
-        .expect("contacts batch create coroutine");
     let created = client
-        .run(coroutine)
-        .expect("contacts batch create")
-        .response;
+        .contact_batch_create(&contacts, names, &[])
+        .expect("contacts batch create");
     let resource_names: Vec<String> = created
         .created_people
         .iter()
@@ -545,9 +511,9 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
         "batch create should expose both created resource names"
     );
 
-    let coroutine = GpeoplePersonsBatchGet::new(&client.auth, &resource_names, names, &[])
-        .expect("persons batch get coroutine");
-    let fetched = client.run(coroutine).expect("persons batch get").response;
+    let fetched = client
+        .person_batch_get(&resource_names, names, &[])
+        .expect("persons batch get");
     assert_eq!(
         fetched.responses.len(),
         2,
@@ -569,21 +535,18 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
             ..person
         })
         .collect();
-    let coroutine = GpeopleContactsBatchUpdate::new(&client.auth, &renamed, names, names, &[])
-        .expect("contacts batch update coroutine");
     let updated = client
-        .run(coroutine)
-        .expect("contacts batch update")
-        .response;
+        .contact_batch_update(&renamed, names, names, &[])
+        .expect("contacts batch update");
     assert_eq!(
         updated.update_result.len(),
         2,
         "batch update should return both contacts"
     );
 
-    let coroutine = GpeopleContactsBatchDelete::new(&client.auth, &resource_names)
-        .expect("contacts batch delete coroutine");
-    client.run(coroutine).expect("contacts batch delete");
+    client
+        .contact_batch_delete(&resource_names)
+        .expect("contacts batch delete");
     leftovers.contacts.retain(|c| !resource_names.contains(c));
 }
 
@@ -592,19 +555,17 @@ fn other_contacts(client: &mut GpeopleClientStd) {
     let fields = &[GpeoplePersonField::EmailAddresses];
 
     client
-        .other_contacts_list(fields, &GpeopleOtherContactsListParams::default())
+        .other_contact_list(fields, &GpeopleOtherContactListParams::default())
         .expect("other contacts list");
 
     client
-        .other_contacts_search("", fields, Some(10))
+        .other_contact_search("", fields, Some(10))
         .expect("other contacts search warmup");
 
     client
-        .other_contacts_search("io-gpeople", fields, Some(10))
+        .other_contact_search("io-gpeople", fields, Some(10))
         .expect("other contacts search");
 }
-
-// --- utils ---------------------------------------------------------------
 
 /// What the run created and has not deleted yet, for [`with_cleanup`]
 /// to remove whichever way the run ends.
@@ -645,11 +606,13 @@ fn vcard_document(tag: &str, uid: &str, tel: &str, note: bool) -> String {
     lines.join("\r\n")
 }
 
-/// Opens the TCP and TLS connection out of the environment token.
+/// Builds the client out of the environment token; its connections
+/// open as the requests need them.
 fn connect() -> GpeopleClientStd {
     env_logger::try_init().ok();
 
-    GpeopleClientStd::connect(token(), Default::default()).expect("connect")
+    let http_auth = SecretString::from(format!("Bearer {}", token()));
+    GpeopleClientStd::new(http_auth, Default::default())
 }
 
 /// Milliseconds since the Unix epoch, to mint a unique tag per run.
@@ -743,6 +706,9 @@ fn default_token_uri() -> String {
 /// The scopes ride in the claims, which is Google's deviation from the
 /// RFC, and io-oauth models it: the token endpoint reads them from there
 /// rather than from the request body.
+///
+/// `iat` and `exp` come from the clock here, in the std client; the
+/// coroutines underneath stay clock-free.
 fn mint_token(key: &str) -> String {
     let key: ServiceAccountKey =
         serde_json::from_str(key).expect("the service account key is valid JSON");
@@ -755,8 +721,7 @@ fn mint_token(key: &str) -> String {
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
     let mut client =
-        Oauth20ClientStd::connect(token_uri, &Tls::default(), key.client_email.as_str())
-            .expect("connect to the token endpoint");
+        Oauth20ClientStd::new(NetHost::default(), token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -765,10 +730,8 @@ fn mint_token(key: &str) -> String {
         ..Default::default()
     };
 
-    // NOTE: iat and exp come from the clock here, in the std client;
-    // the coroutine layer underneath stays clock-free.
     let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -777,7 +740,7 @@ fn mint_token(key: &str) -> String {
     };
 
     let response = client
-        .request_jwt_bearer_grant(params)
+        .jwt_bearer_grant_request(params)
         .expect("trade the assertion for an access token");
 
     match response {

@@ -5,18 +5,16 @@
 
 use alloc::string::String;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::{
-        query::to_field_mask,
-        rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
-        send::{GpeopleSend, GpeopleSendError, GpeopleSendOutput, resource_url},
-    },
+use crate::v1::{
+    query::to_field_mask,
+    rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
+    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url},
 };
 
 #[derive(Serialize)]
@@ -29,69 +27,51 @@ struct Request<'a> {
     sources: &'a [GpeopleReadSourceType],
 }
 
-/// People REST "Other contact" copy into the "myContacts" group; only
-/// `emailAddresses`, `names` and `phoneNumbers` are valid in the copy
-/// mask.
-pub struct GpeopleOtherContactCopy {
-    send: GpeopleSend<GpeoplePerson>,
-}
+/// I/O-free coroutine copying the "Other contact" `resource_name` into
+/// the user's "myContacts" group
+/// (`otherContacts.copyOtherContactToMyContactsGroup`).
+///
+/// `copy_mask` selects which fields to copy (limited to
+/// `emailAddresses`, `names`, `phoneNumbers`); `read_mask` and `sources`
+/// control the returned `GpeoplePerson` representation.
+pub async fn gpeople_other_contact_copy<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    resource_name: &str,
+    copy_mask: &[GpeoplePersonField],
+    read_mask: &[GpeoplePersonField],
+    sources: &[GpeopleReadSourceType],
+) -> Result<GpeoplePerson, GpeopleSendError> {
+    debug!("prepare people other contact for copy");
+    trace!("resource_name: {resource_name:?}");
+    trace!("copy_mask: {copy_mask:?}");
+    trace!("read_mask: {read_mask:?}");
+    trace!("sources: {sources:?}");
 
-impl GpeopleOtherContactCopy {
-    /// Build a coroutine that copies the "Other contact" identified by
-    /// `resource_name` into the user's "myContacts" group.
-    ///
-    /// `copy_mask` selects which fields to copy (limited to
-    /// `emailAddresses`, `names`, `phoneNumbers`); `read_mask` and
-    /// `sources` control the returned `GpeoplePerson` representation.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        resource_name: &str,
-        copy_mask: &[GpeoplePersonField],
-        read_mask: &[GpeoplePersonField],
-        sources: &[GpeopleReadSourceType],
-    ) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people other contact for copy");
-        trace!("resource_name: {resource_name:?}");
-        trace!("copy_mask: {copy_mask:?}");
-        trace!("read_mask: {read_mask:?}");
-        trace!("sources: {sources:?}");
-
-        if resource_name.trim().is_empty() {
-            let err =
-                GpeopleSendError::InvalidRequest("Person resource name cannot be empty".into());
-            return Err(err);
-        }
-
-        if copy_mask.is_empty() {
-            let err = GpeopleSendError::InvalidRequest("Copy mask cannot be empty".into());
-            return Err(err);
-        }
-
-        let tail = ":copyOtherContactToMyContactsGroup";
-        let url = resource_url("otherContacts", resource_name, tail)?;
-
-        let request = Request {
-            copy_mask: to_field_mask(copy_mask),
-            read_mask: to_field_mask(read_mask),
-            sources,
-        };
-
-        let send = GpeopleSend::post_json(auth, url, &request)?;
-
-        Ok(Self { send })
+    if resource_name.trim().is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Person resource name cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GpeopleCoroutine for GpeopleOtherContactCopy {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeoplePerson>, GpeopleSendError>;
-
-    /// Drive the HTTP exchange one step; yields I/O wants until the
-    /// response is fully received, then completes with the copied person.
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people other contact copied");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
+    if copy_mask.is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Copy mask cannot be empty".into());
+        return Err(err);
     }
+
+    let tail = ":copyOtherContactToMyContactsGroup";
+    let url = resource_url("otherContacts", resource_name, tail)?;
+
+    let body = Request {
+        copy_mask: to_field_mask(copy_mask),
+        read_mask: to_field_mask(read_mask),
+        sources,
+    };
+
+    let request = gpeople_request_json(http_auth, "POST", url, &body)?;
+    let out = gpeople_send(io, request).await?;
+
+    debug!("people other contact copied");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

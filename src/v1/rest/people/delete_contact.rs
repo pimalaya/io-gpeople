@@ -2,49 +2,44 @@
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/deleteContact>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::send::{GpeopleNoResponse, GpeopleSend, GpeopleSendError, GpeopleSendOutput, resource_url},
+use crate::v1::send::{
+    GpeopleNoResponse, GpeopleSendError, gpeople_request, gpeople_send, resource_url,
 };
 
-/// People REST contact deletion, by full resource name.
-pub struct GpeopleContactDelete {
-    send: GpeopleSend<GpeopleNoResponse>,
-}
+/// I/O-free coroutine deleting a contact by full resource name
+/// (`people.deleteContact`).
+///
+/// `resource_name` must be non-empty and identify an existing contact.
+///
+/// A 404 after a lost connection may come from the caller's own delete:
+/// io-http's layer resends a DELETE once on a new connection when a
+/// reused one fails before any byte of the response, and a first attempt
+/// that landed removed the contact the second names. Read the contact
+/// again before taking it for a concurrent change.
+pub async fn gpeople_contact_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    resource_name: &str,
+) -> Result<GpeopleNoResponse, GpeopleSendError> {
+    debug!("prepare people contact for deletion");
+    trace!("resource_name: {resource_name:?}");
 
-impl GpeopleContactDelete {
-    /// Build a new contact deletion coroutine.
-    ///
-    /// `resource_name` must be non-empty and identify an existing contact.
-    pub fn new(auth: &HttpAuthBearer, resource_name: &str) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people contact for deletion");
-        trace!("resource_name: {resource_name:?}");
-
-        if resource_name.trim().is_empty() {
-            let err =
-                GpeopleSendError::InvalidRequest("Person resource name cannot be empty".into());
-            return Err(err);
-        }
-
-        let url = resource_url("people", resource_name, ":deleteContact")?;
-        let send = GpeopleSend::delete(auth, url);
-
-        Ok(Self { send })
+    if resource_name.trim().is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Person resource name cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GpeopleCoroutine for GpeopleContactDelete {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeopleNoResponse>, GpeopleSendError>;
+    let url = resource_url("people", resource_name, ":deleteContact")?;
+    let request = gpeople_request(http_auth, "DELETE", url)?;
+    let out = gpeople_send(io, request).await?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people contact deleted");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
-    }
+    debug!("people contact deleted");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

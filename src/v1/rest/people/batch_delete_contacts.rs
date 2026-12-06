@@ -4,17 +4,15 @@
 
 use alloc::string::String;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::send::{
-        GPEOPLE_API_BASE, GpeopleNoResponse, GpeopleSend, GpeopleSendError, GpeopleSendOutput,
-    },
+use crate::v1::send::{
+    GPEOPLE_API_BASE, GpeopleNoResponse, GpeopleSendError, gpeople_request_json, gpeople_send,
 };
 
 #[derive(Serialize)]
@@ -23,40 +21,31 @@ struct Request<'a> {
     resource_names: &'a [String],
 }
 
-/// People REST contacts batch deletion (500 max), by full resource names.
-pub struct GpeopleContactsBatchDelete {
-    send: GpeopleSend<GpeopleNoResponse>,
-}
+/// I/O-free coroutine deleting contacts by full resource names, 500 at
+/// most (`people.batchDeleteContacts`).
+///
+/// `resource_names` must be non-empty; each entry must identify an
+/// existing contact resource.
+pub async fn gpeople_contact_batch_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    resource_names: &[String],
+) -> Result<GpeopleNoResponse, GpeopleSendError> {
+    debug!("prepare people contacts batch deletion");
+    trace!("resource_names: {resource_names:?}");
 
-impl GpeopleContactsBatchDelete {
-    /// Build a new contacts batch deletion coroutine (500 max).
-    ///
-    /// `resource_names` must be non-empty; each entry must identify an
-    /// existing contact resource.
-    pub fn new(auth: &HttpAuthBearer, resource_names: &[String]) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people contacts batch deletion");
-        trace!("resource_names: {resource_names:?}");
-
-        if resource_names.is_empty() {
-            let err = GpeopleSendError::InvalidRequest("Resource names cannot be empty".into());
-            return Err(err);
-        }
-
-        let url = Url::parse(GPEOPLE_API_BASE)?.join("./people:batchDeleteContacts")?;
-        let send = GpeopleSend::post_json(auth, url, &Request { resource_names })?;
-
-        Ok(Self { send })
+    if resource_names.is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Resource names cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GpeopleCoroutine for GpeopleContactsBatchDelete {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeopleNoResponse>, GpeopleSendError>;
+    let url = Url::parse(GPEOPLE_API_BASE)?.join("./people:batchDeleteContacts")?;
+    let body = Request { resource_names };
+    let request = gpeople_request_json(http_auth, "POST", url, &body)?;
+    let out = gpeople_send(io, request).await?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people contacts batch deleted");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
-    }
+    debug!("people contacts batch deleted");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

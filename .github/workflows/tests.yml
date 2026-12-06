@@ -29,4 +29,4 @@ jobs:
         env:
           RUST_LOG: trace
           GPEOPLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
-        run: nix develop -c cargo test --features rustls-ring,vcard --test people -- --ignored
+        run: nix develop -c cargo test --features vcard --test people -- --ignored

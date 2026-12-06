@@ -1,468 +1,971 @@
-//! Std-blocking People client: wraps a `Read + Write` stream plus the
-//! bearer credential and runs the coroutines against
-//! `people.googleapis.com`. Gated behind the `std` feature.
+//! # Google People client surfaces
+//!
+//! Two traits and one implementation of them. [`GpeopleClient`] and
+//! [`GpeopleClientAsync`] carry the method surface (`client` feature, no
+//! std): implement `run`, which pumps a coroutine over io-http's [`Http`]
+//! vocabulary against a transport, and the accessor to the credential,
+//! and inherit every method. [`GpeopleClientStd`] (`std` feature) is the
+//! opinionated blocking implementation: io-http's [`HttpClientStd`], an
+//! [`HttpLayer`] keeping one connection per origin over
+//! pimalaya-stream's [`NetHost`].
+//!
+//! The crate picks no TLS provider: the application enables one on
+//! pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`), and
+//! feature unification hands it to the host. Without one, an `https`
+//! request fails at its connection.
+//!
+//! # Example
+//!
+//! ```rust,no_run
+//! # #[cfg(feature = "std")]
+//! # fn main() {
+//! use io_gpeople::v1::{
+//!     client::{GpeopleClient, GpeopleClientStd},
+//!     rest::people::GpeoplePersonField,
+//! };
+//! use secrecy::SecretString;
+//!
+//! let http_auth = SecretString::from("Bearer token");
+//! let mut client = GpeopleClientStd::new(http_auth, Default::default());
+//! let fields = [GpeoplePersonField::Names];
+//! let page = client.connection_list(&fields, &Default::default()).unwrap();
+//!
+//! for person in &page.connections {
+//!     println!("{}", person.resource_name);
+//! }
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
+//! ```
+//!
+//! [`NetHost`]: pimalaya_stream::net::NetHost
+//! [`HttpLayer`]: io_http::layer::HttpLayer
+//! [`HttpClientStd`]: io_http::client::HttpClientStd
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use core::time::Duration;
-use core::{any::Any, fmt};
+use core::future::Future;
+#[cfg(feature = "std")]
+use core::{fmt, time::Duration};
 
-use alloc::{
-    boxed::Box,
-    string::{String, ToString},
+#[cfg(feature = "std")]
+use alloc::vec::Vec;
+use alloc::{boxed::Box, string::String};
+
+use io_free::io::Io;
+#[cfg(feature = "std")]
+use io_http::client::{HttpClient, HttpClientError, HttpClientStd};
+use io_http::{
+    coroutine::{Http, HttpSendError, http_send_error},
+    rfc9110::request::HttpRequest,
 };
-use io_http::rfc6750::bearer::HttpAuthBearer;
-
-use std::io::{self, Read, Write};
-
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-pub use pimalaya_stream::tls::*;
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use pimalaya_stream::{
-    proxy::Proxy,
-    stream::{Stream, TcpConnectOptions, TlsConnectOptions},
-};
+#[cfg(feature = "std")]
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
+use secrecy::SecretString;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use url::Url;
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
-use crate::v1::send::GPEOPLE_API_BASE;
-use crate::{
-    coroutine::*,
-    v1::{
-        rest::{
-            contact_groups::{
-                GpeopleContactGroup, GpeopleGroupField,
-                create::GpeopleContactGroupCreate,
-                delete::GpeopleContactGroupDelete,
-                get::GpeopleContactGroupGet,
-                list::{
-                    GpeopleContactGroupsList, GpeopleContactGroupsListParams,
-                    GpeopleContactGroupsListResponse,
-                },
-                members::modify::{
-                    GpeopleContactGroupMembersModify, GpeopleContactGroupMembersModifyResponse,
-                },
-                update::GpeopleContactGroupUpdate,
+use crate::v1::{
+    rest::{
+        contact_groups::{
+            GpeopleContactGroup, GpeopleGroupField,
+            batch_get::{GpeopleContactGroupBatchGetResponse, gpeople_contact_group_batch_get},
+            create::gpeople_contact_group_create,
+            delete::gpeople_contact_group_delete,
+            get::gpeople_contact_group_get,
+            list::{
+                GpeopleContactGroupListParams, GpeopleContactGroupListResponse,
+                gpeople_contact_group_list,
             },
-            other_contacts::{
-                copy_other_contact_to_my_contacts_group::GpeopleOtherContactCopy,
-                list::{
-                    GpeopleOtherContactsList, GpeopleOtherContactsListParams,
-                    GpeopleOtherContactsListResponse,
-                },
-                search::GpeopleOtherContactsSearch,
+            members::modify::{
+                GpeopleContactGroupMemberModifyResponse, gpeople_contact_group_member_modify,
             },
-            people::{
-                GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType, GpeopleSearchResponse,
-                connections::list::{
-                    GpeopleConnectionsList, GpeopleConnectionsListParams,
-                    GpeopleConnectionsListResponse,
-                },
-                create_contact::GpeopleContactCreate,
-                delete_contact::GpeopleContactDelete,
-                get::GpeoplePersonGet,
-                search_contacts::GpeopleContactsSearch,
-                update_contact::GpeopleContactUpdate,
+            update::gpeople_contact_group_update,
+        },
+        other_contacts::{
+            copy_other_contact_to_my_contacts_group::gpeople_other_contact_copy,
+            list::{
+                GpeopleOtherContactListParams, GpeopleOtherContactListResponse,
+                gpeople_other_contact_list,
+            },
+            search::gpeople_other_contact_search,
+        },
+        people::{
+            GpeopleDirectorySourceType, GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType,
+            GpeopleSearchResponse,
+            batch_create_contacts::{
+                GpeopleContactBatchCreateResponse, gpeople_contact_batch_create,
+            },
+            batch_delete_contacts::gpeople_contact_batch_delete,
+            batch_update_contacts::{
+                GpeopleContactBatchUpdateResponse, gpeople_contact_batch_update,
+            },
+            connections::list::{
+                GpeopleConnectionListParams, GpeopleConnectionListResponse, gpeople_connection_list,
+            },
+            create_contact::gpeople_contact_create,
+            delete_contact::gpeople_contact_delete,
+            delete_contact_photo::{
+                GpeopleContactPhotoDeleteResponse, gpeople_contact_photo_delete,
+            },
+            get::gpeople_person_get,
+            get_batch_get::{GpeoplePersonBatchGetResponse, gpeople_person_batch_get},
+            list_directory_people::{
+                GpeopleDirectoryListParams, GpeopleDirectoryListResponse, gpeople_directory_list,
+            },
+            search_contacts::gpeople_contact_search,
+            search_directory_people::{
+                GpeopleDirectorySearchParams, GpeopleDirectorySearchResponse,
+                gpeople_directory_search,
+            },
+            update_contact::gpeople_contact_update,
+            update_contact_photo::{
+                GpeopleContactPhotoUpdateResponse, gpeople_contact_photo_update,
             },
         },
-        send::{GpeopleNoResponse, GpeopleSendError, GpeopleSendOutput},
     },
+    send::{GpeopleNoResponse, GpeopleSendError, gpeople_send},
 };
 
-/// Errors produced by [`GpeopleClientStd`] operations.
+/// The vocabulary token every client method runs with.
+pub const IO: Io<Http> = Io::new();
+
+/// How long a read of [`GpeopleClientStd`] waits for the server, by
+/// default: 60 s, as across the family.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub const GPEOPLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Errors returned by the client surfaces.
 #[derive(Debug, Error)]
-pub enum GpeopleClientStdError {
-    /// A People API send coroutine returned an error.
+pub enum GpeopleClientError {
+    /// A People exchange failed.
     #[error(transparent)]
     Send(#[from] GpeopleSendError),
-
-    /// An I/O error occurred while reading from or writing to the stream.
+    /// The implementor's own transport failed.
+    ///
+    /// [`GpeopleClientStd`] answers its network failures to the
+    /// coroutine, so they come back in its error; this variant is for
+    /// failures outside any coroutine, such as a JNI upcall or a
+    /// runtime-specific socket error.
     #[error(transparent)]
-    Io(#[from] io::Error),
-
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    /// A TLS handshake or connection error.
-    #[error(transparent)]
-    Tls(#[from] anyhow::Error),
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    /// The People API base URL contains no host component.
-    #[error("People URL `{0}` has no host")]
-    UrlMissingHost(String),
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    /// The URL scheme is neither `http` nor `https`.
-    #[error("People URL `{0}` has unsupported scheme `{1}` (expected `http` or `https`)")]
-    UrlUnsupportedScheme(String, String),
+    Transport(Box<dyn core::error::Error + Send + Sync>),
 }
 
-/// Optional settings for [`GpeopleClientStd::connect`]; every field has a
-/// default (the TLS backend default, and the proxy resolved from the
-/// environment).
-#[derive(Default)]
-pub struct GpeopleClientStdConnectOptions {
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    /// TLS connector configuration passed to the underlying stream.
-    pub tls: Tls,
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    /// How the connection reaches the API: [`Proxy::System`] resolves it
-    /// from the environment, [`Proxy::None`] connects directly.
-    pub proxy: Proxy,
-}
-
-const READ_BUFFER_SIZE: usize = 16 * 1024;
-
-/// Std-blocking People API client holding a stream and a bearer credential.
-pub struct GpeopleClientStd {
-    /// The underlying read/write stream used for all HTTP communication.
-    pub stream: Box<dyn GpeopleStream>,
-    /// The bearer-token credential attached to every outgoing request.
-    pub auth: HttpAuthBearer,
-}
-
-impl GpeopleClientStd {
-    /// Construct a client from an existing stream and a bearer token.
-    pub fn new<S: Read + Write + Send + 'static>(stream: S, token: impl ToString) -> Self {
-        Self {
-            stream: Box::new(stream),
-            auth: HttpAuthBearer::new(token.to_string()),
+impl GpeopleClientError {
+    /// The HTTP exchange failure this error comes from, if any, whatever
+    /// the method: the connection could not be opened
+    /// ([`HttpSendError::Connect`], no byte of the request written), was
+    /// lost or interrupted once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read
+    /// ([`HttpSendError::Send`]).
+    ///
+    /// `None` for a failure of the People API's own: a status, a
+    /// redirect, a response that does not parse, an argument refused; and
+    /// `None` for a request refused before any byte of it was sent
+    /// ([`HttpSendError::is_refused`]), which fails the same way when sent
+    /// again.
+    ///
+    /// It walks the source chain with io-http's [`http_send_error`], so
+    /// that a caller tells a network failure from a refusal without
+    /// matching every method's error.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        match self {
+            Self::Transport(err) => http_send_error(err.as_ref()),
+            err => http_send_error(err),
         }
     }
+}
 
-    #[cfg(any(
-        feature = "rustls-aws",
-        feature = "rustls-ring",
-        feature = "native-tls"
-    ))]
-    /// Open a TLS connection to `people.googleapis.com` and return a client.
-    pub fn connect(
-        token: impl ToString,
-        options: GpeopleClientStdConnectOptions,
-    ) -> Result<Self, GpeopleClientStdError> {
-        let GpeopleClientStdConnectOptions { tls, proxy } = options;
-
-        let url = Url::parse(GPEOPLE_API_BASE).expect("People API base URL is valid");
-        let host = url
-            .host_str()
-            .ok_or_else(|| GpeopleClientStdError::UrlMissingHost(url.to_string()))?;
-
-        let stream = match url.scheme() {
-            "http" => {
-                let port = url.port().unwrap_or(80);
-                let opts = TcpConnectOptions {
-                    proxy,
-                    ..Default::default()
-                };
-
-                Stream::connect_tcp(host, port, opts)?
+/// Emits the [`GpeopleClient`] and [`GpeopleClientAsync`] method surfaces
+/// from a single list of delegations.
+///
+/// Both traits carry the same one-line bodies, differing only in whether
+/// they hand back a value or a future. Writing them twice is how two
+/// implementations of one thing drift apart, so the list is written once
+/// and expanded twice.
+///
+/// The invocation opens with `|auth|`, the name its coroutine expressions
+/// give the credential: each generated body clones it out of the client
+/// first, so that the coroutine borrows nothing of the client `run` takes
+/// mutably.
+macro_rules! gpeople_client_methods {
+    (
+        |$a:ident|
+        $(
+            $(#[$meta:meta])*
+            fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $out:ty {
+                $coroutine:expr
             }
-            "https" => {
-                let port = url.port().unwrap_or(443);
-                let opts = TlsConnectOptions {
-                    tls,
-                    proxy,
-                    ..Default::default()
-                };
+        )*
+    ) => {
+        /// Blocking Google People method surface: implement [`run`] and the
+        /// credential accessor, and inherit every method.
+        ///
+        /// [`GpeopleClientStd`] (`std` feature) implements it over
+        /// io-http's `HttpClientStd`; a caller whose transport is its own
+        /// (an application host, a platform HTTP stack, a JNI upcall
+        /// bridge, an in-memory test double) implements the same two
+        /// methods, answering [`HttpSend`], and gets the rest.
+        ///
+        /// [`run`] takes any future, as io-free pumps them: a coroutine of
+        /// another vocabulary, or a future that is no coroutine at all,
+        /// compiles and panics at its first resume. The methods below run
+        /// over [`Http`].
+        ///
+        /// The host stamps the network profile: a method asks with the
+        /// default [`NetProfile`], and a host serving several backends sets
+        /// the profile of the one whose coroutine it runs on each request
+        /// before answering it ([`HttpYield::set_profile`]).
+        ///
+        /// The coroutines read with no deadline of their own: [`run`]
+        /// bounds each read, as [`GpeopleClientStd`] does with the
+        /// `read_timeout` of its `HttpClientStd`, or a server gone silent
+        /// blocks the run for ever.
+        ///
+        /// A host hands a 3xx response back unchanged and never follows it
+        /// itself: every request carries the `Authorization` of
+        /// [`Self::http_auth`], which following would send to an origin
+        /// the coroutine never chose. A platform stack following redirects
+        /// by default must have that turned off. No People method follows
+        /// a redirect: a 3xx fails it with
+        /// [`GpeopleSendError::UnexpectedRedirect`]. A coroutine for which
+        /// a redirect belongs to the protocol would ask io-http's
+        /// [`HttpRedirectDecide`] first, which the host answers to decide;
+        /// none here does.
+        ///
+        /// A host may resend an idempotent request: io-http's layer, which
+        /// [`GpeopleClientStd`] runs, sends a PUT or a DELETE once more on
+        /// a new connection when a reused one fails before any byte of the
+        /// response. A write whose first attempt landed then reads as a
+        /// refusal: [`contact_delete`] as a 404,
+        /// [`contact_group_update`] as an etag mismatch. After a lost
+        /// connection, read the resource again before taking such an
+        /// answer for a concurrent change.
+        ///
+        /// The trait is not dyn-compatible, because [`run`] is generic.
+        ///
+        /// [`run`]: Self::run
+        /// [`contact_delete`]: Self::contact_delete
+        /// [`contact_group_update`]: Self::contact_group_update
+        /// [`HttpSend`]: io_http::coroutine::HttpSend
+        /// [`HttpRedirectDecide`]: io_http::coroutine::HttpRedirectDecide
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
+        /// [`NetProfile`]: io_free::net::NetProfile
+        pub trait GpeopleClient {
+            /// Runs a coroutine over [`Http`] to completion, answering its
+            /// requests against the transport.
+            fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
+            where
+                F: Future<Output = Result<T, E>>,
+                GpeopleClientError: From<E>;
 
-                Stream::connect_tls(host, port, opts)?
+            /// The `Authorization` header value every request carries
+            /// (`Bearer <token>`).
+            fn http_auth(&self) -> &SecretString;
+
+            /// Sends `request` as it is ([`gpeople_send`]) and parses the
+            /// 2xx body into `T`: the passthrough, for a request the
+            /// methods below do not cover. Build it with
+            /// [`gpeople_request`](crate::v1::send::gpeople_request) and
+            /// [`Self::http_auth`].
+            fn raw<T: DeserializeOwned>(
+                &mut self,
+                request: HttpRequest,
+            ) -> Result<T, GpeopleClientError> {
+                self.run(gpeople_send(IO, request))
             }
-            scheme => {
-                return Err(GpeopleClientStdError::UrlUnsupportedScheme(
-                    url.to_string(),
-                    scheme.to_string(),
-                ));
-            }
-        };
 
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-
-        Ok(Self {
-            stream: Box::new(stream),
-            auth: HttpAuthBearer::new(token.to_string()),
-        })
-    }
-
-    /// Replace the underlying stream, e.g. after a reconnect.
-    pub fn set_stream<S: Read + Write + Send + 'static>(&mut self, stream: S) {
-        self.stream = Box::new(stream);
-    }
-
-    /// Drive a People coroutine to completion, performing all I/O on the
-    /// client's stream.
-    pub fn run<C, T>(
-        &mut self,
-        mut coroutine: C,
-    ) -> Result<GpeopleSendOutput<T>, GpeopleClientStdError>
-    where
-        C: GpeopleCoroutine<
-                Yield = GpeopleYield,
-                Return = Result<GpeopleSendOutput<T>, GpeopleSendError>,
-            >,
-    {
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
-
-        loop {
-            match coroutine.resume(arg.take()) {
-                GpeopleCoroutineState::Complete(Ok(out)) => return Ok(out),
-                GpeopleCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                GpeopleCoroutineState::Yielded(GpeopleYield::WantsRead) => {
-                    let n = self.stream.read(&mut buf)?;
-                    arg = Some(&buf[..n]);
+            $(
+                $(#[$meta])*
+                fn $name(&mut self, $($arg: $ty),*) -> Result<$out, GpeopleClientError> {
+                    let auth = self.http_auth().clone();
+                    self.run(async move {
+                        let $a = &auth;
+                        $coroutine.await
+                    })
                 }
-                GpeopleCoroutineState::Yielded(GpeopleYield::WantsWrite(bytes)) => {
-                    self.stream.write_all(&bytes)?;
-                    arg = None;
-                }
-            }
+            )*
         }
-    }
 
-    /// List the authenticated user's contacts (people.connections.list).
-    pub fn connections_list(
-        &mut self,
-        person_fields: &[GpeoplePersonField],
-        params: &GpeopleConnectionsListParams,
-    ) -> Result<GpeopleSendOutput<GpeopleConnectionsListResponse>, GpeopleClientStdError> {
-        let coroutine = GpeopleConnectionsList::new(&self.auth, person_fields, params)?;
-        self.run(coroutine)
-    }
+        /// Async Google People method surface, the [`GpeopleClient`] twin
+        /// for callers whose transport is a future.
+        ///
+        /// The coroutines know nothing of the runtime: [`run`] answers their
+        /// requests with the transport's own futures between two resumes.
+        /// The `Send` bounds keep every method spawnable: a plain `async fn`
+        /// in a trait cannot promise that the future it returns is `Send`,
+        /// so the return types are spelled out as `impl Future<..> + Send`,
+        /// with `Send` as a supertrait so `&mut Self` carries through, as
+        /// io-http's `HttpClientAsync`. [`GpeopleClient`] carries no such
+        /// bound: a blocking call returns a value, and requiring `Send`
+        /// there would exclude a client built on a thread-affine handle.
+        ///
+        /// What [`GpeopleClient`] says of the profile, of the read
+        /// deadline, of redirects and of resends holds here: a host stamps
+        /// the profile ([`HttpYield::set_profile`]), bounds each read,
+        /// hands a 3xx response back unchanged, never following it, and
+        /// may resend a PUT or a DELETE once on a new connection.
+        ///
+        /// [`run`]: Self::run
+        /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
+        pub trait GpeopleClientAsync: Send {
+            /// Runs a coroutine over [`Http`] to completion, answering its
+            /// requests against the transport.
+            fn run<F, T, E>(
+                &mut self,
+                coroutine: F,
+            ) -> impl Future<Output = Result<T, GpeopleClientError>> + Send
+            where
+                F: Future<Output = Result<T, E>> + Send,
+                T: Send,
+                E: Send,
+                GpeopleClientError: From<E>;
 
-    /// Fetch a single person by resource name (people.get).
-    pub fn person_get(
-        &mut self,
+            /// The `Authorization` header value every request carries
+            /// (`Bearer <token>`).
+            fn http_auth(&self) -> &SecretString;
+
+            /// Sends `request` as it is ([`gpeople_send`]) and parses the
+            /// 2xx body into `T`: the passthrough.
+            fn raw<T: DeserializeOwned + Send>(
+                &mut self,
+                request: HttpRequest,
+            ) -> impl Future<Output = Result<T, GpeopleClientError>> + Send {
+                async move { self.run(gpeople_send(IO, request)).await }
+            }
+
+            $(
+                $(#[$meta])*
+                fn $name(
+                    &mut self,
+                    $($arg: $ty),*
+                ) -> impl Future<Output = Result<$out, GpeopleClientError>> + Send {
+                    let auth = self.http_auth().clone();
+
+                    async move {
+                        let coroutine = async move {
+                            let $a = &auth;
+                            $coroutine.await
+                        };
+
+                        self.run(coroutine).await
+                    }
+                }
+            )*
+        }
+    };
+}
+
+gpeople_client_methods! {
+    |auth|
+
+    /// Gets a person by full resource name (`people.get`,
+    /// [`gpeople_person_get`]).
+    fn person_get(
         resource_name: &str,
         person_fields: &[GpeoplePersonField],
         sources: &[GpeopleReadSourceType],
-    ) -> Result<GpeopleSendOutput<GpeoplePerson>, GpeopleClientStdError> {
-        let coroutine = GpeoplePersonGet::new(&self.auth, resource_name, person_fields, sources)?;
-        self.run(coroutine)
+    ) -> GpeoplePerson {
+        gpeople_person_get(IO, auth, resource_name, person_fields, sources)
     }
 
-    /// Create a new contact and return the created person (people.createContact).
-    pub fn contact_create(
-        &mut self,
+    /// Gets persons by full resource names, 200 at most
+    /// (`people.getBatchGet`, [`gpeople_person_batch_get`]).
+    fn person_batch_get(
+        resource_names: &[String],
+        person_fields: &[GpeoplePersonField],
+        sources: &[GpeopleReadSourceType],
+    ) -> GpeoplePersonBatchGetResponse {
+        gpeople_person_batch_get(IO, auth, resource_names, person_fields, sources)
+    }
+
+    /// Lists a page of the contacts of the user
+    /// (`people.connections.list`, [`gpeople_connection_list`]).
+    fn connection_list(
+        person_fields: &[GpeoplePersonField],
+        params: &GpeopleConnectionListParams<'_>,
+    ) -> GpeopleConnectionListResponse {
+        gpeople_connection_list(IO, auth, person_fields, params)
+    }
+
+    /// Creates a contact (`people.createContact`,
+    /// [`gpeople_contact_create`]).
+    fn contact_create(
         person: &GpeoplePerson,
         person_fields: &[GpeoplePersonField],
         sources: &[GpeopleReadSourceType],
-    ) -> Result<GpeopleSendOutput<GpeoplePerson>, GpeopleClientStdError> {
-        let coroutine = GpeopleContactCreate::new(&self.auth, person, person_fields, sources)?;
-        self.run(coroutine)
+    ) -> GpeoplePerson {
+        gpeople_contact_create(IO, auth, person, person_fields, sources)
     }
 
-    /// Update an existing contact and return the updated person
-    /// (people.updateContact).
-    pub fn contact_update(
-        &mut self,
+    /// Updates a contact, replacing the masked fields
+    /// (`people.updateContact`, [`gpeople_contact_update`]).
+    fn contact_update(
         person: &GpeoplePerson,
         update_person_fields: &[GpeoplePersonField],
         person_fields: &[GpeoplePersonField],
         sources: &[GpeopleReadSourceType],
-    ) -> Result<GpeopleSendOutput<GpeoplePerson>, GpeopleClientStdError> {
-        let coroutine = GpeopleContactUpdate::new(
-            &self.auth,
-            person,
-            update_person_fields,
-            person_fields,
-            sources,
-        )?;
-        self.run(coroutine)
+    ) -> GpeoplePerson {
+        gpeople_contact_update(IO, auth, person, update_person_fields, person_fields, sources)
     }
 
-    /// Delete a contact by resource name (people.deleteContact).
-    pub fn contact_delete(
-        &mut self,
-        resource_name: &str,
-    ) -> Result<GpeopleSendOutput<GpeopleNoResponse>, GpeopleClientStdError> {
-        let coroutine = GpeopleContactDelete::new(&self.auth, resource_name)?;
-        self.run(coroutine)
+    /// Deletes a contact (`people.deleteContact`,
+    /// [`gpeople_contact_delete`]).
+    fn contact_delete(resource_name: &str) -> GpeopleNoResponse {
+        gpeople_contact_delete(IO, auth, resource_name)
     }
 
-    /// Search the authenticated user's contacts by query string
-    /// (people.searchContacts).
-    pub fn contacts_search(
-        &mut self,
+    /// Creates contacts, 200 at most (`people.batchCreateContacts`,
+    /// [`gpeople_contact_batch_create`]).
+    fn contact_batch_create(
+        persons: &[GpeoplePerson],
+        read_mask: &[GpeoplePersonField],
+        sources: &[GpeopleReadSourceType],
+    ) -> GpeopleContactBatchCreateResponse {
+        gpeople_contact_batch_create(IO, auth, persons, read_mask, sources)
+    }
+
+    /// Updates contacts, 200 at most (`people.batchUpdateContacts`,
+    /// [`gpeople_contact_batch_update`]).
+    fn contact_batch_update(
+        persons: &[GpeoplePerson],
+        update_mask: &[GpeoplePersonField],
+        read_mask: &[GpeoplePersonField],
+        sources: &[GpeopleReadSourceType],
+    ) -> GpeopleContactBatchUpdateResponse {
+        gpeople_contact_batch_update(IO, auth, persons, update_mask, read_mask, sources)
+    }
+
+    /// Deletes contacts, 500 at most (`people.batchDeleteContacts`,
+    /// [`gpeople_contact_batch_delete`]).
+    fn contact_batch_delete(resource_names: &[String]) -> GpeopleNoResponse {
+        gpeople_contact_batch_delete(IO, auth, resource_names)
+    }
+
+    /// Searches the contacts by prefix query (`people.searchContacts`,
+    /// [`gpeople_contact_search`]).
+    fn contact_search(
         query: &str,
         read_mask: &[GpeoplePersonField],
         page_size: Option<u32>,
         sources: &[GpeopleReadSourceType],
-    ) -> Result<GpeopleSendOutput<GpeopleSearchResponse>, GpeopleClientStdError> {
-        let coroutine =
-            GpeopleContactsSearch::new(&self.auth, query, read_mask, page_size, sources)?;
-        self.run(coroutine)
+    ) -> GpeopleSearchResponse {
+        gpeople_contact_search(IO, auth, query, read_mask, page_size, sources)
     }
 
-    /// List the authenticated user's contact groups
-    /// (contactGroups.list).
-    pub fn contact_groups_list(
-        &mut self,
+    /// Updates the photo of a contact from JPEG or PNG bytes
+    /// (`people.updateContactPhoto`, [`gpeople_contact_photo_update`]).
+    fn contact_photo_update(
+        resource_name: &str,
+        photo: &[u8],
+        person_fields: &[GpeoplePersonField],
+        sources: &[GpeopleReadSourceType],
+    ) -> GpeopleContactPhotoUpdateResponse {
+        gpeople_contact_photo_update(IO, auth, resource_name, photo, person_fields, sources)
+    }
+
+    /// Deletes the photo of a contact (`people.deleteContactPhoto`,
+    /// [`gpeople_contact_photo_delete`]).
+    fn contact_photo_delete(
+        resource_name: &str,
+        person_fields: &[GpeoplePersonField],
+        sources: &[GpeopleReadSourceType],
+    ) -> GpeopleContactPhotoDeleteResponse {
+        gpeople_contact_photo_delete(IO, auth, resource_name, person_fields, sources)
+    }
+
+    /// Lists a page of the domain directory people
+    /// (`people.listDirectoryPeople`, [`gpeople_directory_list`]).
+    fn directory_list(
+        read_mask: &[GpeoplePersonField],
+        sources: &[GpeopleDirectorySourceType],
+        params: &GpeopleDirectoryListParams<'_>,
+    ) -> GpeopleDirectoryListResponse {
+        gpeople_directory_list(IO, auth, read_mask, sources, params)
+    }
+
+    /// Searches the domain directory people by prefix query
+    /// (`people.searchDirectoryPeople`, [`gpeople_directory_search`]).
+    fn directory_search(
+        query: &str,
+        read_mask: &[GpeoplePersonField],
+        sources: &[GpeopleDirectorySourceType],
+        params: &GpeopleDirectorySearchParams<'_>,
+    ) -> GpeopleDirectorySearchResponse {
+        gpeople_directory_search(IO, auth, query, read_mask, sources, params)
+    }
+
+    /// Lists a page of the contact groups (`contactGroups.list`,
+    /// [`gpeople_contact_group_list`]).
+    fn contact_group_list(
         group_fields: &[GpeopleGroupField],
-        params: &GpeopleContactGroupsListParams,
-    ) -> Result<GpeopleSendOutput<GpeopleContactGroupsListResponse>, GpeopleClientStdError> {
-        let coroutine = GpeopleContactGroupsList::new(&self.auth, group_fields, params)?;
-        self.run(coroutine)
+        params: &GpeopleContactGroupListParams<'_>,
+    ) -> GpeopleContactGroupListResponse {
+        gpeople_contact_group_list(IO, auth, group_fields, params)
     }
 
-    /// Fetch a single contact group by resource name (contactGroups.get).
-    pub fn contact_group_get(
-        &mut self,
+    /// Gets a contact group by full resource name (`contactGroups.get`,
+    /// [`gpeople_contact_group_get`]).
+    fn contact_group_get(
         resource_name: &str,
         max_members: Option<u32>,
         group_fields: &[GpeopleGroupField],
-    ) -> Result<GpeopleSendOutput<GpeopleContactGroup>, GpeopleClientStdError> {
-        let coroutine =
-            GpeopleContactGroupGet::new(&self.auth, resource_name, max_members, group_fields)?;
-        self.run(coroutine)
+    ) -> GpeopleContactGroup {
+        gpeople_contact_group_get(IO, auth, resource_name, max_members, group_fields)
     }
 
-    /// Create a new contact group and return it (contactGroups.create).
-    pub fn contact_group_create(
-        &mut self,
+    /// Gets contact groups by full resource names, 200 at most
+    /// (`contactGroups.batchGet`, [`gpeople_contact_group_batch_get`]).
+    fn contact_group_batch_get(
+        resource_names: &[String],
+        max_members: Option<u32>,
+        group_fields: &[GpeopleGroupField],
+    ) -> GpeopleContactGroupBatchGetResponse {
+        gpeople_contact_group_batch_get(IO, auth, resource_names, max_members, group_fields)
+    }
+
+    /// Creates a contact group (`contactGroups.create`,
+    /// [`gpeople_contact_group_create`]).
+    fn contact_group_create(
         group: &GpeopleContactGroup,
         read_group_fields: &[GpeopleGroupField],
-    ) -> Result<GpeopleSendOutput<GpeopleContactGroup>, GpeopleClientStdError> {
-        let coroutine = GpeopleContactGroupCreate::new(&self.auth, group, read_group_fields)?;
-        self.run(coroutine)
+    ) -> GpeopleContactGroup {
+        gpeople_contact_group_create(IO, auth, group, read_group_fields)
     }
 
-    /// Update an existing contact group and return it
-    /// (contactGroups.update).
-    pub fn contact_group_update(
-        &mut self,
+    /// Updates a contact group, replacing the masked fields
+    /// (`contactGroups.update`, [`gpeople_contact_group_update`]).
+    fn contact_group_update(
         group: &GpeopleContactGroup,
         update_group_fields: &[GpeopleGroupField],
         read_group_fields: &[GpeopleGroupField],
-    ) -> Result<GpeopleSendOutput<GpeopleContactGroup>, GpeopleClientStdError> {
-        let coroutine = GpeopleContactGroupUpdate::new(
-            &self.auth,
-            group,
-            update_group_fields,
-            read_group_fields,
-        )?;
-        self.run(coroutine)
+    ) -> GpeopleContactGroup {
+        gpeople_contact_group_update(IO, auth, group, update_group_fields, read_group_fields)
     }
 
-    /// Delete a contact group; optionally also delete its member contacts
-    /// (contactGroups.delete).
-    pub fn contact_group_delete(
-        &mut self,
-        resource_name: &str,
-        delete_contacts: bool,
-    ) -> Result<GpeopleSendOutput<GpeopleNoResponse>, GpeopleClientStdError> {
-        let coroutine = GpeopleContactGroupDelete::new(&self.auth, resource_name, delete_contacts)?;
-        self.run(coroutine)
+    /// Deletes a contact group, and its contacts too when
+    /// `delete_contacts` (`contactGroups.delete`,
+    /// [`gpeople_contact_group_delete`]).
+    fn contact_group_delete(resource_name: &str, delete_contacts: bool) -> GpeopleNoResponse {
+        gpeople_contact_group_delete(IO, auth, resource_name, delete_contacts)
     }
 
-    /// Add and/or remove members from a contact group
-    /// (contactGroups.members.modify).
-    pub fn contact_group_members_modify(
-        &mut self,
+    /// Adds members to a contact group and removes others from it
+    /// (`contactGroups.members.modify`,
+    /// [`gpeople_contact_group_member_modify`]).
+    fn contact_group_member_modify(
         resource_name: &str,
         resource_names_to_add: &[String],
         resource_names_to_remove: &[String],
-    ) -> Result<GpeopleSendOutput<GpeopleContactGroupMembersModifyResponse>, GpeopleClientStdError>
-    {
-        let coroutine = GpeopleContactGroupMembersModify::new(
-            &self.auth,
+    ) -> GpeopleContactGroupMemberModifyResponse {
+        gpeople_contact_group_member_modify(
+            IO,
+            auth,
             resource_name,
             resource_names_to_add,
             resource_names_to_remove,
-        )?;
-        self.run(coroutine)
+        )
     }
 
-    /// List the authenticated user's "other contacts" (otherContacts.list).
-    pub fn other_contacts_list(
-        &mut self,
+    /// Lists a page of the "Other contacts" (`otherContacts.list`,
+    /// [`gpeople_other_contact_list`]).
+    fn other_contact_list(
         read_mask: &[GpeoplePersonField],
-        params: &GpeopleOtherContactsListParams,
-    ) -> Result<GpeopleSendOutput<GpeopleOtherContactsListResponse>, GpeopleClientStdError> {
-        let coroutine = GpeopleOtherContactsList::new(&self.auth, read_mask, params)?;
-        self.run(coroutine)
+        params: &GpeopleOtherContactListParams<'_>,
+    ) -> GpeopleOtherContactListResponse {
+        gpeople_other_contact_list(IO, auth, read_mask, params)
     }
 
-    /// Search other contacts by query string (otherContacts.search).
-    pub fn other_contacts_search(
-        &mut self,
+    /// Searches the "Other contacts" by prefix query
+    /// (`otherContacts.search`, [`gpeople_other_contact_search`]).
+    fn other_contact_search(
         query: &str,
         read_mask: &[GpeoplePersonField],
         page_size: Option<u32>,
-    ) -> Result<GpeopleSendOutput<GpeopleSearchResponse>, GpeopleClientStdError> {
-        let coroutine = GpeopleOtherContactsSearch::new(&self.auth, query, read_mask, page_size)?;
-        self.run(coroutine)
+    ) -> GpeopleSearchResponse {
+        gpeople_other_contact_search(IO, auth, query, read_mask, page_size)
     }
 
-    /// Copy an other contact into the user's personal contacts
-    /// (otherContacts.copyOtherContactToMyContactsGroup).
-    pub fn other_contact_copy(
-        &mut self,
+    /// Copies an "Other contact" into the "myContacts" group
+    /// (`otherContacts.copyOtherContactToMyContactsGroup`,
+    /// [`gpeople_other_contact_copy`]).
+    fn other_contact_copy(
         resource_name: &str,
         copy_mask: &[GpeoplePersonField],
         read_mask: &[GpeoplePersonField],
         sources: &[GpeopleReadSourceType],
-    ) -> Result<GpeopleSendOutput<GpeoplePerson>, GpeopleClientStdError> {
-        let coroutine =
-            GpeopleOtherContactCopy::new(&self.auth, resource_name, copy_mask, read_mask, sources)?;
-        self.run(coroutine)
+    ) -> GpeoplePerson {
+        gpeople_other_contact_copy(IO, auth, resource_name, copy_mask, read_mask, sources)
     }
 }
 
+/// Optional settings for [`GpeopleClientStd`].
+///
+/// The default uses the TLS backend default, resolves the proxy from the
+/// environment and waits [`GPEOPLE_READ_TIMEOUT`] for a read.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[derive(Clone, Debug)]
+pub struct GpeopleClientStdOptions {
+    /// How `https` connections are secured. A non-empty `tls.rustls.alpn`
+    /// replaces the ALPN protocols offered; empty, the default, offers
+    /// [`GpeopleClientStd::default_alpn`] (`http/1.1`).
+    pub tls: Tls,
+    /// How the connections reach the API: [`Proxy::System`] resolves it
+    /// from the environment, [`Proxy::None`] connects directly.
+    pub proxy: Proxy,
+    /// How long a read waits for the server, `None` waiting for ever. It
+    /// bounds the connect, the TLS handshake and each write too.
+    pub read_timeout: Option<Duration>,
+}
+
+#[cfg(feature = "std")]
+impl Default for GpeopleClientStdOptions {
+    fn default() -> Self {
+        Self {
+            tls: Tls::default(),
+            proxy: Proxy::default(),
+            read_timeout: Some(GPEOPLE_READ_TIMEOUT),
+        }
+    }
+}
+
+/// Std-blocking Google People client: io-http's [`HttpClientStd`],
+/// keeping one connection per origin, plus the credential.
+///
+/// Nothing is sent until the first method runs: the connection opens as
+/// the requests need it.
+///
+/// The layer resends an idempotent request (GET, PUT, DELETE) once on a
+/// new connection when a reused one fails before any byte of the
+/// response. A delete or a group update whose first attempt landed then
+/// fails with a 404 or an etag mismatch: after a lost connection, read
+/// the resource again before taking such an answer for a concurrent
+/// change.
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub struct GpeopleClientStd {
+    http: HttpClientStd,
+    /// The `Authorization` header value added to every request
+    /// (`Bearer <token>`), to replace before the token expires.
+    pub http_auth: SecretString,
+}
+
+#[cfg(feature = "std")]
+impl GpeopleClient for GpeopleClientStd {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GpeopleClientError: From<E>,
+    {
+        let coroutine = async { Ok::<_, HttpClientError>(coroutine.await) };
+
+        match self.http.run(coroutine) {
+            Ok(output) => Ok(output?),
+            Err(err) => Err(GpeopleClientError::Transport(Box::new(err))),
+        }
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.http_auth
+    }
+}
+
+#[cfg(feature = "std")]
+impl GpeopleClientStd {
+    /// Builds a client sending `http_auth`, the whole `Authorization`
+    /// header value (`Bearer <token>`), with every request, its
+    /// connections opened with the TLS and the proxy of `opts` as the
+    /// requests need them.
+    pub fn new(http_auth: SecretString, opts: GpeopleClientStdOptions) -> Self {
+        let GpeopleClientStdOptions {
+            tls,
+            proxy,
+            read_timeout,
+        } = opts;
+
+        let alpn = tls.rustls.alpn.clone();
+        let mut http = HttpClientStd::new(NetHost::new(tls, proxy));
+        http.read_timeout = read_timeout;
+
+        if !alpn.is_empty() {
+            http.layer().alpn = alpn;
+        }
+
+        Self { http, http_auth }
+    }
+
+    /// Default ALPN list for People TLS handshakes: `["http/1.1"]`.
+    pub fn default_alpn() -> Vec<String> {
+        HttpClientStd::default_alpn()
+    }
+
+    /// The HTTP client answering the requests: its layer (ALPN, head
+    /// limit, probe) and its read timeout are the People client's.
+    pub fn http(&mut self) -> &mut HttpClientStd {
+        &mut self.http
+    }
+}
+
+#[cfg(feature = "std")]
 impl fmt::Debug for GpeopleClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GpeopleClientStd")
-            .field("auth", &self.auth)
+            .field("http_auth", &self.http_auth)
             .finish_non_exhaustive()
     }
 }
 
-/// Object-safe stream used by [`GpeopleClientStd`]; combines `Read`, `Write`,
-/// `Send`, and `Any` so the concrete type can be recovered at runtime.
-pub trait GpeopleStream: Read + Write + Send + Any {
-    /// Return a mutable `Any` reference to the underlying concrete type.
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-}
+#[cfg(test)]
+mod tests {
+    use core::{future::Future, mem};
 
-impl<T: Read + Write + Send + Any> GpeopleStream for T {
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
+    use alloc::{borrow::ToOwned, boxed::Box, string::String, vec, vec::Vec};
+
+    use io_free::net::NetError;
+    use io_http::{
+        client::HttpClientError,
+        coroutine::{HttpOutput, HttpSendError},
+        rfc9112::send::Http11SendError,
+    };
+    use secrecy::SecretString;
+
+    use crate::{
+        script::*,
+        v1::{
+            client::{GpeopleClient, GpeopleClientAsync, GpeopleClientError},
+            rest::people::GpeoplePersonField,
+            send::{GpeopleSendError, gpeople_api_url, gpeople_request},
+        },
+    };
+
+    const NAMES: &[GpeoplePersonField] = &[GpeoplePersonField::Names];
+
+    /// A client answering each request with the next canned reply, and
+    /// keeping the request lines it was asked.
+    struct Scripted {
+        replies: Vec<HttpOutput<'static>>,
+        lines: Vec<String>,
+        http_auth: SecretString,
+    }
+
+    impl Scripted {
+        fn new(replies: Vec<HttpOutput<'static>>) -> Self {
+            Self {
+                replies,
+                lines: Vec::new(),
+                http_auth: SecretString::from("Bearer fake-token"),
+            }
+        }
+    }
+
+    impl GpeopleClient for Scripted {
+        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
+        where
+            F: Future<Output = Result<T, E>>,
+            GpeopleClientError: From<E>,
+        {
+            let run = script(coroutine, mem::take(&mut self.replies));
+
+            for request in run.requests() {
+                let wire = request.to_http_11_vec().unwrap();
+                let wire = String::from_utf8(wire).unwrap();
+                self.lines.extend(wire.lines().next().map(str::to_owned));
+            }
+
+            Ok(run.output?)
+        }
+
+        fn http_auth(&self) -> &SecretString {
+            &self.http_auth
+        }
+    }
+
+    /// A method runs its coroutine over the implementor, with the
+    /// credential of the client.
+    #[test]
+    fn a_method_runs_over_the_implementor() {
+        let mut client = Scripted::new(vec![ok(br#"{"resourceName":"people/c1"}"#)]);
+        let person = client.person_get("people/c1", NAMES, &[]).unwrap();
+
+        assert_eq!(person.resource_name, "people/c1");
+        assert_eq!(
+            client.lines,
+            ["GET /v1/people/c1?personFields=names HTTP/1.1"]
+        );
+    }
+
+    /// An argument refused before the request fails the method without
+    /// asking the transport anything.
+    #[test]
+    fn a_refused_argument_asks_nothing() {
+        let mut client = Scripted::new(Vec::new());
+        let err = client.contact_delete("c1").unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                GpeopleClientError::Send(GpeopleSendError::InvalidRequest(_))
+            ),
+            "{err:?}"
+        );
+        assert!(client.lines.is_empty());
+    }
+
+    /// An async client whose transport is never reached.
+    struct Detached {
+        http_auth: SecretString,
+    }
+
+    impl GpeopleClientAsync for Detached {
+        async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
+        where
+            F: Future<Output = Result<T, E>> + Send,
+            T: Send,
+            E: Send,
+            GpeopleClientError: From<E>,
+        {
+            drop(coroutine);
+            let err = GpeopleSendError::InvalidRequest("detached".into());
+            Err(GpeopleClientError::Send(err))
+        }
+
+        fn http_auth(&self) -> &SecretString {
+            &self.http_auth
+        }
+    }
+
+    fn assert_send<T: Send>(_: T) {}
+
+    /// The futures of the async twin move onto a spawned task.
+    #[test]
+    fn async_methods_are_send() {
+        let mut client = Detached {
+            http_auth: SecretString::from("Bearer fake-token"),
+        };
+        let person = Default::default();
+        let names = vec![String::from("people/c1")];
+
+        assert_send(client.connection_list(NAMES, &Default::default()));
+        assert_send(client.contact_update(&person, NAMES, NAMES, &[]));
+        assert_send(client.contact_photo_update("people/c1", &[1], NAMES, &[]));
+        assert_send(client.contact_group_member_modify("contactGroups/a", &names, &[]));
+        assert_send(client.directory_search("a", NAMES, &[], &Default::default()));
+        assert_send(
+            client.raw::<serde_json::Value>(
+                gpeople_request(
+                    &SecretString::from("Bearer t"),
+                    "GET",
+                    gpeople_api_url(&["people", "me"]).unwrap(),
+                )
+                .unwrap(),
+            ),
+        );
+    }
+
+    /// The same network failure reads the same whatever the method, and a
+    /// failure of the People API's own reads as none.
+    #[test]
+    fn http_send_error_tells_the_network_from_a_refusal() {
+        let connect = fail(HttpSendError::Connect(NetError::TimedOut));
+        let mut client = Scripted::new(vec![connect]);
+        let err = client
+            .contact_group_list(&[], &Default::default())
+            .unwrap_err();
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+            "{err:?}"
+        );
+
+        let lost = fail(HttpSendError::Net(NetError::Eof));
+        let mut client = Scripted::new(vec![lost]);
+        let err = client.contact_delete("people/c1").unwrap_err();
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+            "{err:?}"
+        );
+
+        let cut = fail(HttpSendError::Send(Http11SendError::Eof));
+        let mut client = Scripted::new(vec![cut]);
+        let err = client
+            .other_contact_search("jane", NAMES, None)
+            .unwrap_err();
+        assert!(
+            matches!(err.http_send_error(), Some(HttpSendError::Send(_))),
+            "{err:?}"
+        );
+
+        let refused = fail(HttpSendError::UrlMissingHost);
+        let mut client = Scripted::new(vec![refused]);
+        let err = client.person_get("people/me", NAMES, &[]).unwrap_err();
+        assert!(err.http_send_error().is_none(), "{err:?}");
+
+        let mut client = Scripted::new(vec![send(403, b"")]);
+        let err = client
+            .contact_group_get("contactGroups/a", None, &[])
+            .unwrap_err();
+        assert!(err.http_send_error().is_none(), "{err:?}");
+        assert!(
+            matches!(&err, GpeopleClientError::Send(err) if err.status() == Some(403)),
+            "{err:?}"
+        );
+
+        let transport = HttpClientError::Send(HttpSendError::Net(NetError::Interrupted));
+        let err = GpeopleClientError::Transport(Box::new(transport));
+        assert!(matches!(
+            err.http_send_error(),
+            Some(HttpSendError::Net(NetError::Interrupted))
+        ));
+    }
+
+    /// The passthrough sends the request as it is, its credential the one
+    /// the caller put in it.
+    #[test]
+    fn raw_sends_the_request_as_it_is() {
+        let mut client = Scripted::new(vec![ok(br#"{"resourceName":"people/me"}"#)]);
+        let url = gpeople_api_url(&["people", "me"]).unwrap();
+        let request = gpeople_request(client.http_auth(), "GET", url).unwrap();
+        let me: serde_json::Value = client.raw(request).unwrap();
+
+        assert_eq!(me, serde_json::json!({ "resourceName": "people/me" }));
+        assert_eq!(client.lines, ["GET /v1/people/me HTTP/1.1"]);
+    }
+
+    /// The std client offers `http/1.1` through ALPN unless the options
+    /// name protocols of their own, which replace it, and reads at 60 s
+    /// by default.
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_client_offers_http11_unless_the_options_name_protocols() {
+        use alloc::string::ToString;
+        use core::time::Duration;
+
+        use crate::v1::client::{GpeopleClientStd, GpeopleClientStdOptions};
+
+        let auth = SecretString::from("Bearer t");
+        let mut client = GpeopleClientStd::new(auth.clone(), Default::default());
+        assert_eq!(client.http().layer().alpn, ["http/1.1"]);
+        assert_eq!(client.http().read_timeout, Some(Duration::from_secs(60)));
+
+        let mut opts = GpeopleClientStdOptions::default();
+        opts.tls.rustls.alpn = vec!["h2".to_string()];
+        opts.read_timeout = None;
+        let mut client = GpeopleClientStd::new(auth, opts);
+        assert_eq!(client.http().layer().alpn, ["h2"]);
+        assert_eq!(client.http().read_timeout, None);
+    }
+
+    /// The std client's `Debug` never shows the credential.
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_client_keeps_the_token_out_of_its_debug_output() {
+        use alloc::format;
+
+        use crate::v1::client::GpeopleClientStd;
+
+        let auth = SecretString::from("Bearer s3cr3t");
+        let client = GpeopleClientStd::new(auth, Default::default());
+        let debug = format!("{client:?}");
+
+        assert!(!debug.contains("s3cr3t"), "{debug}");
     }
 }

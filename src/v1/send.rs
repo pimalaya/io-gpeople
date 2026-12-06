@@ -1,10 +1,44 @@
-//! HTTP/JSON transport every People coroutine delegates to: builds the
-//! authorized request and parses the JSON response, or the People error
-//! envelope on failure.
+//! The exchange every People coroutine runs.
+//!
+//! [`gpeople_request`], [`gpeople_request_json`] and
+//! [`gpeople_request_with`] build the authorized request (the
+//! `Authorization` header value, JSON in and out); [`gpeople_send`] asks it
+//! with one [`HttpSend`] and parses either the 2xx body or the People error
+//! envelope into [`GpeopleSendError`]. A 3xx fails with
+//! [`GpeopleSendError::UnexpectedRedirect`]: People calls follow no
+//! redirect.
 //!
 //! People API reference: <https://developers.google.com/people/api/rest>.
+//!
+//! # Example
+//!
+//! A raw call, as a passthrough command would send one:
+//!
+//! ```rust,no_run
+//! # #[cfg(feature = "std")]
+//! # fn main() {
+//! use io_gpeople::v1::{
+//!     client::{GpeopleClient, GpeopleClientStd, IO},
+//!     send::{gpeople_api_url, gpeople_request, gpeople_send},
+//! };
+//! use secrecy::SecretString;
+//! use serde_json::Value;
+//!
+//! let http_auth = SecretString::from("Bearer token");
+//! let opts = Default::default();
+//! let mut client = GpeopleClientStd::new(http_auth.clone(), opts);
+//! let mut url = gpeople_api_url(&["people", "me"]).unwrap();
+//! url.query_pairs_mut().append_pair("personFields", "names");
+//! let request = gpeople_request(&http_auth, "GET", url).unwrap();
+//! let me: Value = client.run(gpeople_send(IO, request)).unwrap();
+//!
+//! println!("{me}");
+//! # }
+//! # #[cfg(not(feature = "std"))]
+//! # fn main() {}
+//! ```
 
-use core::{fmt, marker::PhantomData};
+use core::fmt;
 
 use alloc::{
     format,
@@ -12,25 +46,42 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::{HttpCoroutine, HttpCoroutineState},
-    rfc3986::path::{HttpUrlBuildError, http_url_build},
-    rfc6750::bearer::HttpAuthBearer,
-    rfc9110::{
-        request::HttpRequest,
-        send::{HttpSendOutput, HttpSendYield},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    rfc3986::{
+        path::{HttpUrlBuildError, http_url_build},
+        redact::HttpUrlLog,
     },
-    rfc9112::send::{Http11Send, Http11SendError},
+    rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
+    rfc9112::send::Http11SendError,
 };
-use log::trace;
+use log::{debug, trace};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use url::Url;
 
-use crate::coroutine::{GpeopleCoroutine, GpeopleCoroutineState, GpeopleYield};
-
 /// Base URL for the Google People API v1.
 pub const GPEOPLE_API_BASE: &str = "https://people.googleapis.com/v1/";
+
+/// The People API URL of `segments` under [`GPEOPLE_API_BASE`], each one
+/// percent-encoded as a single path segment, so that an identifier can
+/// never read as a path separator, a query or a fragment. A method rides
+/// on the last segment (`people:batchGet`).
+///
+/// A segment the URL would drop or resolve names no resource and is
+/// refused: an empty one, `.`, `..`, or one holding a tab or a line
+/// break.
+pub fn gpeople_api_url(segments: &[&str]) -> Result<Url, GpeopleSendError> {
+    http_url_build(GPEOPLE_API_BASE, segments).map_err(|err| match err {
+        HttpUrlBuildError::InvalidBaseUrl(err, _) => GpeopleSendError::ParseUrl(err),
+        HttpUrlBuildError::InvalidSegment(segment) => {
+            let reason = format!("path segment {segment:?} would not reach the server");
+            GpeopleSendError::InvalidRequest(reason)
+        }
+    })
+}
 
 /// The People API URL of the `<collection>/<id>` resource name, then `tail`
 /// (a `:method`, a `/sub:method` or nothing), the id one encoded segment.
@@ -75,30 +126,52 @@ impl<'de> Deserialize<'de> for GpeopleNoResponse {
     }
 }
 
-/// Errors that can occur while sending a People API HTTP request.
-#[derive(Debug, Error)]
+/// Errors that can occur during a People exchange.
+#[derive(Error)]
 pub enum GpeopleSendError {
-    /// The underlying HTTP/1.1 send coroutine failed.
+    /// The HTTP exchange failed: the connection could not open
+    /// ([`HttpSendError::Connect`]), was lost ([`HttpSendError::Net`]),
+    /// or the response could not be read; or the request was refused
+    /// before any byte of it was sent ([`HttpSendError::is_refused`]),
+    /// its head apart, which fails with [`Self::InvalidRequest`].
     #[error("People HTTP request failed: {0}")]
-    Send(#[from] Http11SendError),
+    Send(#[from] HttpSendError),
     /// The request body could not be serialized to JSON.
     #[error("People request serialization failed: {0}")]
     SerializeRequest(#[source] serde_json::Error),
     /// The response body could not be deserialized from JSON.
     #[error("People response parsing failed: {0}")]
     ParseResponse(#[source] serde_json::Error),
-    /// A URL passed to a coroutine constructor could not be parsed.
+    /// The request URL could not be built.
     #[error("People URL parsing failed: {0}")]
     ParseUrl(#[from] url::ParseError),
-    /// A request parameter was rejected before the HTTP round-trip.
+    /// A request parameter was refused before anything was asked.
     #[error("Invalid People request: {0}")]
     InvalidRequest(String),
     /// The API returned a non-2xx status with an error envelope.
     #[error("{0}")]
     Api(GpeopleApiError),
-    /// The server issued a redirect, which the client never follows.
-    #[error("People server returned an unexpected redirect")]
-    UnexpectedRedirect,
+    /// The server answered with a redirect, to this URL, which is never
+    /// followed.
+    #[error("People server returned an unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
+    UnexpectedRedirect(Url),
+}
+
+impl fmt::Debug for GpeopleSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+            Self::SerializeRequest(err) => f.debug_tuple("SerializeRequest").field(err).finish(),
+            Self::ParseResponse(err) => f.debug_tuple("ParseResponse").field(err).finish(),
+            Self::ParseUrl(err) => f.debug_tuple("ParseUrl").field(err).finish(),
+            Self::InvalidRequest(reason) => f.debug_tuple("InvalidRequest").field(reason).finish(),
+            Self::Api(err) => f.debug_tuple("Api").field(err).finish(),
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                f.debug_tuple("UnexpectedRedirect").field(&url).finish()
+            }
+        }
+    }
 }
 
 impl GpeopleSendError {
@@ -242,180 +315,124 @@ impl GpeopleApiError {
     }
 }
 
-/// Successful output from a [`GpeopleSend`] coroutine.
-#[derive(Clone, Debug)]
-pub struct GpeopleSendOutput<T> {
-    /// The deserialized API response body.
-    pub response: T,
-    /// Whether the server indicated the connection can be reused.
-    pub keep_alive: bool,
+/// Builds an authorized, bodiless People request: `method` on `url`,
+/// accepting JSON.
+///
+/// An `Authorization` value holding a control character is refused.
+pub fn gpeople_request(
+    http_auth: &SecretString,
+    method: &str,
+    url: Url,
+) -> Result<HttpRequest, GpeopleSendError> {
+    gpeople_request_with(http_auth, method, url, None, Vec::new())
 }
 
-/// I/O-free coroutine that sends one HTTP request to the People API and
-/// deserializes the JSON response into `T`.
-pub struct GpeopleSend<T> {
-    state: State,
-    _phantom: PhantomData<T>,
+/// Builds an authorized People request: `method` on `url` with `body` as
+/// JSON.
+///
+/// The body is serialized first, then the header values checked as
+/// [`gpeople_request_with`] does.
+pub fn gpeople_request_json<B: Serialize + ?Sized>(
+    http_auth: &SecretString,
+    method: &str,
+    url: Url,
+    body: &B,
+) -> Result<HttpRequest, GpeopleSendError> {
+    let body = serde_json::to_vec(body).map_err(GpeopleSendError::SerializeRequest)?;
+    let content_type = Some("application/json");
+    gpeople_request_with(http_auth, method, url, content_type, body)
 }
 
-impl<T: DeserializeOwned> GpeopleSend<T> {
-    /// Build a `GET` request coroutine for the given URL.
-    pub fn get(auth: &HttpAuthBearer, url: Url) -> Self {
-        Self::with_method(auth, "GET", url, None, Vec::new())
+/// Builds an authorized People request: `method` on `url`, accepting JSON,
+/// carrying `body` under `content_type` when given.
+///
+/// An `Authorization` value holding a control character is refused: it
+/// would end the header line it rides on. The error names the header,
+/// never its value. A method or a content type that would split the
+/// request is refused by the host's serialiser, which [`gpeople_send`]
+/// reads as [`GpeopleSendError::InvalidRequest`].
+pub fn gpeople_request_with(
+    http_auth: &SecretString,
+    method: &str,
+    url: Url,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<HttpRequest, GpeopleSendError> {
+    let authorization = gpeople_authorization(http_auth)?;
+
+    debug!("prepare request to send");
+    trace!("method: {method}");
+
+    let mut request = HttpRequest::get(url)
+        .header("Accept", "application/json")
+        .header("Authorization", authorization)
+        .body(body);
+
+    if let Some(content_type) = content_type {
+        request = request.header("Content-Type", content_type);
     }
 
-    /// Build a `DELETE` request coroutine for the given URL.
-    pub fn delete(auth: &HttpAuthBearer, url: Url) -> Self {
-        Self::with_method(auth, "DELETE", url, None, Vec::new())
-    }
+    request.method = method.into();
 
-    /// Build a `POST` request coroutine with a JSON-serialized body.
-    pub fn post_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GpeopleSendError> {
-        let body = serde_json::to_vec(body).map_err(GpeopleSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "POST",
-            url,
-            Some("application/json"),
-            body,
-        ))
-    }
+    Ok(request)
+}
 
-    /// Build a `PUT` request coroutine with a JSON-serialized body.
-    pub fn put_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GpeopleSendError> {
-        let body = serde_json::to_vec(body).map_err(GpeopleSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "PUT",
-            url,
-            Some("application/json"),
-            body,
-        ))
-    }
+/// Sends `request` with one [`HttpSend`] and parses its 2xx JSON body
+/// into `T`.
+///
+/// An empty 2xx body (a delete) reads as `{}`: [`GpeopleNoResponse`]
+/// ignores it and struct responses fall back to their `#[serde(default)]`
+/// fields, where `null` would fail every struct response with "invalid
+/// type: null".
+///
+/// A redirect fails with [`GpeopleSendError::UnexpectedRedirect`], any
+/// other non-2xx status with [`GpeopleSendError::Api`]. A head the host
+/// refuses to serialise fails with [`GpeopleSendError::InvalidRequest`],
+/// as one refused before it is asked.
+pub async fn gpeople_send<V, T>(io: Io<V>, request: HttpRequest) -> Result<T, GpeopleSendError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+{
+    let HttpResponse { body, .. } = gpeople_exchange(io, request).await?;
 
-    /// Build a `PATCH` request coroutine with a JSON-serialized body.
-    pub fn patch_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GpeopleSendError> {
-        let body = serde_json::to_vec(body).map_err(GpeopleSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "PATCH",
-            url,
-            Some("application/json"),
-            body,
-        ))
-    }
+    let body = if body.is_empty() {
+        b"{}".as_slice()
+    } else {
+        body.as_slice()
+    };
 
-    /// Build a request coroutine for an arbitrary HTTP method, optional
-    /// content type, and raw body bytes.
-    ///
-    /// A method, content type or token that would split the request fails
-    /// the first resume with [`Http11SendError::InvalidRequest`].
-    pub fn with_method(
-        auth: &HttpAuthBearer,
-        method: &str,
-        url: Url,
-        content_type: Option<&str>,
-        body: Vec<u8>,
-    ) -> Self {
-        let host = url.host_str().unwrap_or("localhost");
+    serde_json::from_slice(body).map_err(GpeopleSendError::ParseResponse)
+}
 
-        let mut request = HttpRequest::get(url.clone())
-            .header("Host", host)
-            .header("Accept", "application/json")
-            .header("Authorization", auth.to_authorization())
-            .body(body);
+/// Sends `request` with one [`HttpSend`] and gives its 2xx response.
+async fn gpeople_exchange<V: Yields<HttpSend>>(
+    io: Io<V>,
+    request: HttpRequest,
+) -> Result<HttpResponse, GpeopleSendError> {
+    let url = request.url.clone();
 
-        if let Some(content_type) = content_type {
-            request = request.header("Content-Type", content_type);
+    debug!("send people request");
+    trace!("url: {}", HttpUrlLog(url.as_str()));
+
+    let response = match http_send(io, HttpSendParams::new(request)).await {
+        Ok(response) => response,
+        Err(HttpSendError::Send(Http11SendError::InvalidRequest(err))) => {
+            return Err(GpeopleSendError::InvalidRequest(err.to_string()));
         }
+        Err(err) => return Err(err.into()),
+    };
 
-        request.method = method.into();
-
-        trace!("send People {method} request to {url}");
-
-        Self {
-            state: State::Send(Http11Send::new(request)),
-            _phantom: PhantomData,
-        }
+    if let Some(redirect) = HttpRedirect::from_response(&url, &response) {
+        return Err(GpeopleSendError::UnexpectedRedirect(redirect.url));
     }
-}
 
-impl<T: DeserializeOwned> GpeopleCoroutine for GpeopleSend<T> {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<T>, GpeopleSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        trace!("send: {}", self.state);
-        match &mut self.state {
-            State::Send(send) => match send.resume(arg) {
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    GpeopleCoroutineState::Yielded(GpeopleYield::WantsRead)
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    GpeopleCoroutineState::Yielded(GpeopleYield::WantsWrite(bytes))
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { .. }) => {
-                    GpeopleCoroutineState::Complete(Err(GpeopleSendError::UnexpectedRedirect))
-                }
-                HttpCoroutineState::Complete(Err(err)) => {
-                    GpeopleCoroutineState::Complete(Err(err.into()))
-                }
-                HttpCoroutineState::Complete(Ok(HttpSendOutput {
-                    response,
-                    keep_alive,
-                    ..
-                })) => {
-                    if response.status.is_success() {
-                        // NOTE: `null` would fail every struct response.
-                        let body = if response.body.is_empty() {
-                            b"{}".as_slice()
-                        } else {
-                            response.body.as_slice()
-                        };
-
-                        match serde_json::from_slice::<T>(body) {
-                            Ok(response) => {
-                                GpeopleCoroutineState::Complete(Ok(GpeopleSendOutput {
-                                    response,
-                                    keep_alive,
-                                }))
-                            }
-                            Err(err) => GpeopleCoroutineState::Complete(Err(
-                                GpeopleSendError::ParseResponse(err),
-                            )),
-                        }
-                    } else {
-                        let err = GpeopleApiError::parse(*response.status, &response.body);
-                        GpeopleCoroutineState::Complete(Err(GpeopleSendError::Api(err)))
-                    }
-                }
-            },
-        }
+    if !response.status.is_success() {
+        let err = GpeopleApiError::parse(*response.status, &response.body);
+        return Err(GpeopleSendError::Api(err));
     }
-}
 
-enum State {
-    Send(Http11Send),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send"),
-        }
-    }
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -515,4 +532,195 @@ fn strip_markup(body: &str) -> String {
     }
 
     out
+}
+
+/// The `Authorization` header value `http_auth` exposes, refused when it
+/// holds a control character.
+fn gpeople_authorization(http_auth: &SecretString) -> Result<String, GpeopleSendError> {
+    let authorization = http_auth.expose_secret().to_string();
+
+    if authorization.chars().any(char::is_control) {
+        let message = "Authorization header value holds a control character";
+        return Err(GpeopleSendError::InvalidRequest(message.to_string()));
+    }
+
+    Ok(authorization)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{format, string::ToString, vec, vec::Vec};
+
+    use io_free::{io::Io, net::NetProfile};
+    use io_http::{
+        coroutine::{Http, HttpSendError, HttpYield},
+        rfc9110::request::HttpRequest,
+        rfc9112::send::Http11SendError,
+    };
+    use secrecy::SecretString;
+    use serde_json::Value;
+
+    use crate::{
+        script::*,
+        v1::send::{
+            GpeopleNoResponse, GpeopleSendError, gpeople_api_url, gpeople_request,
+            gpeople_request_with, gpeople_send,
+        },
+    };
+
+    const IO: Io<Http> = Io::new();
+
+    fn get(path: &[&str]) -> HttpRequest {
+        let auth = SecretString::from("Bearer fake-token");
+        let url = gpeople_api_url(path).unwrap();
+        gpeople_request(&auth, "GET", url).unwrap()
+    }
+
+    /// The request asked is the one built, with the default profile, the
+    /// host of its URL written by the host's serialiser.
+    #[test]
+    fn request_is_asked_as_built() {
+        let request = get(&["people", "me"]);
+        let run = script(gpeople_send::<_, Value>(IO, request), vec![ok(b"{}")]);
+        let wire = run.wire();
+
+        assert!(wire.starts_with("GET /v1/people/me HTTP/1.1\r\n"), "{wire}");
+        assert!(wire.contains("host: people.googleapis.com\r\n"), "{wire}");
+        assert!(
+            wire.contains("Authorization: Bearer fake-token\r\n"),
+            "{wire}"
+        );
+        assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
+
+        let HttpYield::Send(params) = &run.asked[0] else {
+            panic!("expected one HttpSend");
+        };
+        assert_eq!(params.profile, NetProfile::default());
+    }
+
+    /// A method rides on the last segment, its colon kept.
+    #[test]
+    fn a_method_rides_on_the_last_segment() {
+        let url = gpeople_api_url(&["people:batchGet"]).unwrap();
+        assert_eq!(url.path(), "/v1/people:batchGet");
+
+        let url = gpeople_api_url(&["contactGroups", "a/b?c#d"]).unwrap();
+        assert_eq!(url.path(), "/v1/contactGroups/a%2Fb%3Fc%23d");
+
+        let err = gpeople_api_url(&["people", ".."]).unwrap_err();
+        assert!(
+            matches!(err, GpeopleSendError::InvalidRequest(_)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn empty_success_body_reads_as_an_empty_object() {
+        let request = get(&["people", "c1:deleteContact"]);
+        let run = script(
+            gpeople_send::<_, GpeopleNoResponse>(IO, request),
+            vec![send(204, b"")],
+        );
+        assert_eq!(run.output.unwrap(), GpeopleNoResponse);
+
+        let request = get(&["people", "c1"]);
+        let run = script(gpeople_send::<_, Value>(IO, request), vec![send(200, b"")]);
+        assert_eq!(run.output.unwrap(), serde_json::json!({}));
+    }
+
+    /// A redirect is a value, never followed nor handed to the host to
+    /// decide; neither its message nor its `Debug` holds the userinfo or
+    /// the query values of the URL it names.
+    #[test]
+    fn redirect_returns_unexpected_redirect() {
+        let location = "https://alice:hunter2@other.example.com/v1/?token=s3cr3t";
+        let request = get(&["people", "me"]);
+        let reply = send_with(302, &[("Location", location)]);
+        let run = script(gpeople_send::<_, Value>(IO, request), vec![reply]);
+
+        assert!(run.decides().is_empty());
+
+        let err = run.output.unwrap_err();
+        let message = err.to_string();
+
+        assert!(
+            matches!(&err, GpeopleSendError::UnexpectedRedirect(url) if url.as_str() == location),
+            "{err:?}"
+        );
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("s3cr3t"), "{message}");
+        let shown = "https://[REDACTED]@other.example.com/v1/?token=[REDACTED]";
+        assert!(message.ends_with(shown), "{message}");
+
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("s3cr3t"), "{debug}");
+        assert!(debug.contains(shown), "{debug}");
+    }
+
+    /// A 3xx carrying no location reads as its status.
+    #[test]
+    fn redirect_without_location_returns_api_error() {
+        let request = get(&["people", "me"]);
+        let run = script(gpeople_send::<_, Value>(IO, request), vec![send(302, b"")]);
+
+        assert_eq!(run.output.unwrap_err().status(), Some(302));
+    }
+
+    #[test]
+    fn host_failure_returns_send_error() {
+        let request = get(&["people", "me"]);
+        let reply = fail(HttpSendError::Send(Http11SendError::Eof));
+        let run = script(gpeople_send::<_, Value>(IO, request), vec![reply]);
+
+        assert!(matches!(
+            run.output.unwrap_err(),
+            GpeopleSendError::Send(HttpSendError::Send(Http11SendError::Eof))
+        ));
+    }
+
+    /// The token is checked where the request is built, before anything
+    /// is asked, and the error never quotes it.
+    #[test]
+    fn token_holding_a_control_character_is_refused() {
+        for token in [
+            "Bearer fake\r\nX-Injected: 1",
+            "Bearer fake\n",
+            "Bearer \0",
+            "Bearer fake\t",
+            "Bearer fake\u{7f}",
+        ] {
+            let auth = SecretString::from(token);
+            let url = gpeople_api_url(&["people", "me"]).unwrap();
+            let err = gpeople_request(&auth, "GET", url).unwrap_err();
+
+            assert!(
+                matches!(&err, GpeopleSendError::InvalidRequest(_)),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains("fake"), "{err}");
+        }
+    }
+
+    /// A method that is not a token is refused by the host's serialiser
+    /// and read as an invalid request, as one refused before it is asked.
+    #[test]
+    fn head_refused_by_the_host_is_an_invalid_request() {
+        use io_http::rfc9110::request::HttpRequestError;
+
+        let auth = SecretString::from("Bearer fake-token");
+        let url = gpeople_api_url(&["people", "me"]).unwrap();
+        let request = gpeople_request_with(&auth, "GE T", url, None, Vec::new()).unwrap();
+        let refusal = HttpRequestError::InvalidMethod("GE T".into());
+        let reply = fail(HttpSendError::Send(Http11SendError::InvalidRequest(
+            refusal,
+        )));
+        let run = script(gpeople_send::<_, Value>(IO, request), vec![reply]);
+
+        assert!(
+            matches!(run.output, Err(GpeopleSendError::InvalidRequest(_))),
+            "{:?}",
+            run.output
+        );
+    }
 }

@@ -2,9 +2,9 @@
 //!
 //! `rest` mirrors the REST resource tree (`people`, `contactGroups`,
 //! `otherContacts`); `send` and `query` are the shared request
-//! primitives, and `client` the optional std driver.
+//! primitives, and `client` the client surfaces.
 
-#[cfg(feature = "std")]
+#[cfg(feature = "client")]
 pub mod client;
 #[cfg(feature = "client")]
 pub mod query;

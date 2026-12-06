@@ -4,26 +4,24 @@
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::{
-        query::{to_field_mask, to_query_pairs},
-        rest::contact_groups::{GpeopleContactGroup, GpeopleGroupField},
-        send::{GPEOPLE_API_BASE, GpeopleSend, GpeopleSendError, GpeopleSendOutput},
-    },
+use crate::v1::{
+    query::{to_field_mask, to_query_pairs},
+    rest::contact_groups::{GpeopleContactGroup, GpeopleGroupField},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
 };
 
 /// Optional query parameters for listing contact groups
 /// (`contactGroups.list`).
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GpeopleContactGroupsListParams<'a> {
+pub struct GpeopleContactGroupListParams<'a> {
     /// Maximum number of groups to return per page (server default: 30,
     /// max: 1000).
     pub page_size: Option<u32>,
@@ -36,7 +34,7 @@ pub struct GpeopleContactGroupsListParams<'a> {
 /// People REST contact groups listing response (one page of groups).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GpeopleContactGroupsListResponse {
+pub struct GpeopleContactGroupListResponse {
     /// Contact groups returned for this page of results.
     #[serde(default)]
     pub contact_groups: Vec<GpeopleContactGroup>,
@@ -52,47 +50,34 @@ pub struct GpeopleContactGroupsListResponse {
     pub total_items: Option<u32>,
 }
 
-/// People REST contact groups listing, wrapping a page of groups.
-pub struct GpeopleContactGroupsList {
-    send: GpeopleSend<GpeopleContactGroupsListResponse>,
-}
+/// I/O-free coroutine listing a page of contact groups for the given
+/// field mask and optional pagination and sync parameters
+/// (`contactGroups.list`).
+pub async fn gpeople_contact_group_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    group_fields: &[GpeopleGroupField],
+    params: &GpeopleContactGroupListParams<'_>,
+) -> Result<GpeopleContactGroupListResponse, GpeopleSendError> {
+    debug!("prepare people contact groups listing");
+    trace!("group_fields: {group_fields:?}");
+    trace!("params: {params:?}");
 
-impl GpeopleContactGroupsList {
-    /// Build a contact-groups listing coroutine for the given field mask
-    /// and optional pagination/sync parameters.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        group_fields: &[GpeopleGroupField],
-        params: &GpeopleContactGroupsListParams,
-    ) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people contact groups listing");
-        trace!("group_fields: {group_fields:?}");
-        trace!("params: {params:?}");
+    let mut url = Url::parse(GPEOPLE_API_BASE)?.join("contactGroups")?;
 
-        let mut url = Url::parse(GPEOPLE_API_BASE)?.join("contactGroups")?;
-
-        {
-            let mut pairs = url.query_pairs_mut();
-            if !group_fields.is_empty() {
-                pairs.append_pair("groupFields", &to_field_mask(group_fields));
-            }
-            pairs.extend_pairs(to_query_pairs(params));
+    {
+        let mut pairs = url.query_pairs_mut();
+        if !group_fields.is_empty() {
+            pairs.append_pair("groupFields", &to_field_mask(group_fields));
         }
-
-        let send = GpeopleSend::get(auth, url);
-
-        Ok(Self { send })
+        pairs.extend_pairs(to_query_pairs(params));
     }
-}
 
-impl GpeopleCoroutine for GpeopleContactGroupsList {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeopleContactGroupsListResponse>, GpeopleSendError>;
+    let request = gpeople_request(http_auth, "GET", url)?;
+    let out = gpeople_send(io, request).await?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people contact groups listed");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
-    }
+    debug!("people contact groups listed");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }
