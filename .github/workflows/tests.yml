@@ -27,6 +27,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run the live tests
         env:
-          RUST_LOG: trace
+          RUST_LOG: debug
           GPEOPLE_SERVICE_ACCOUNT_KEY: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_KEY }}
         run: nix develop -c cargo test --features vcard --test people -- --ignored
