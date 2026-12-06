@@ -16,11 +16,11 @@ use crate::v1::send::{
 ///
 /// `resource_name` must be non-empty and identify an existing contact.
 ///
-/// A 404 after a lost connection may come from the caller's own delete:
-/// io-http's layer resends a DELETE once on a new connection when a
-/// reused one fails before any byte of the response, and a first attempt
-/// that landed removed the contact the second names. Read the contact
-/// again before taking it for a concurrent change.
+/// A DELETE lost with a reused connection fails with the network error
+/// that lost it, written once: io-http's layer never sends a write again,
+/// since its first attempt may have landed. Read the contact again before
+/// deleting it again: a landed deletion removed the contact a second one
+/// names, which fails with a 404.
 pub async fn gpeople_contact_delete<V: Yields<HttpSend>>(
     io: Io<V>,
     http_auth: &SecretString,

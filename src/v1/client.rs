@@ -232,14 +232,16 @@ macro_rules! gpeople_client_methods {
         /// [`HttpRedirectDecide`] first, which the host answers to decide;
         /// none here does.
         ///
-        /// A host may resend an idempotent request: io-http's layer, which
-        /// [`GpeopleClientStd`] runs, sends a PUT or a DELETE once more on
-        /// a new connection when a reused one fails before any byte of the
-        /// response. A write whose first attempt landed then reads as a
-        /// refusal: [`contact_delete`] as a 404,
-        /// [`contact_group_update`] as an etag mismatch. After a lost
-        /// connection, read the resource again before taking such an
-        /// answer for a concurrent change.
+        /// A host may resend a safe request: io-http's layer, which
+        /// [`GpeopleClientStd`] runs, sends a GET once more on a new
+        /// connection when a reused one fails before any byte of the
+        /// response. It never sends a write again: a PUT, a PATCH, a POST
+        /// or a DELETE lost that way is written once and fails with the
+        /// network error that lost it, which
+        /// [`GpeopleClientError::http_send_error`] finds. Its first attempt
+        /// may have landed, so read the resource again before sending it
+        /// again: sent again, a landed [`contact_delete`] reads as a 404,
+        /// a landed [`contact_group_update`] as an etag mismatch.
         ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
@@ -303,7 +305,8 @@ macro_rules! gpeople_client_methods {
         /// deadline, of redirects and of resends holds here: a host stamps
         /// the profile ([`HttpYield::set_profile`]), bounds each read,
         /// hands a 3xx response back unchanged, never following it, and
-        /// may resend a PUT or a DELETE once on a new connection.
+        /// may resend a GET once on a new connection, never a write, which
+        /// fails with its network error, written once.
         ///
         /// [`run`]: Self::run
         /// [`HttpYield::set_profile`]: io_http::coroutine::HttpYield::set_profile
@@ -635,12 +638,13 @@ impl Default for GpeopleClientStdOptions {
 /// Nothing is sent until the first method runs: the connection opens as
 /// the requests need it.
 ///
-/// The layer resends an idempotent request (GET, PUT, DELETE) once on a
-/// new connection when a reused one fails before any byte of the
-/// response. A delete or a group update whose first attempt landed then
-/// fails with a 404 or an etag mismatch: after a lost connection, read
-/// the resource again before taking such an answer for a concurrent
-/// change.
+/// The layer resends a request of a safe method (GET) once on a new
+/// connection when a reused one fails before any byte of the response. A
+/// write lost that way is written once and fails with the network error
+/// that lost it ([`GpeopleClientError::http_send_error`]): its first
+/// attempt may have landed, so read the resource again before sending it
+/// again, since a landed delete or group update would then fail with a
+/// 404 or an etag mismatch.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub struct GpeopleClientStd {

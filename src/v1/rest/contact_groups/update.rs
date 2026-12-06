@@ -39,11 +39,11 @@ struct Request<'a> {
 /// logged, its resource name is; the group the server returns is, at
 /// trace level.
 ///
-/// An etag mismatch after a lost connection may come from the caller's
-/// own write: io-http's layer resends a PUT once on a new connection when
-/// a reused one fails before any byte of the response, and a first
-/// attempt that landed moved the etag the second carries. Read the group
-/// again before taking it for a concurrent change.
+/// A PUT lost with a reused connection fails with the network error that
+/// lost it, written once: io-http's layer never sends a write again, since
+/// its first attempt may have landed. Read the group again before updating
+/// it again: a landed update moved the etag a second one carries, which
+/// fails as an etag mismatch.
 pub async fn gpeople_contact_group_update<V: Yields<HttpSend>>(
     io: Io<V>,
     http_auth: &SecretString,
