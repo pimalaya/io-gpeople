@@ -41,10 +41,9 @@
 //! [`NetHost`]: pimalaya_stream::net::NetHost
 //! [`HttpLayer`]: io_http::layer::HttpLayer
 //! [`HttpClientStd`]: io_http::client::HttpClientStd
-
-use core::future::Future;
 #[cfg(feature = "std")]
-use core::{fmt, time::Duration};
+use core::time::Duration;
+use core::{fmt, future::Future};
 
 #[cfg(feature = "std")]
 use alloc::vec::Vec;
@@ -52,7 +51,7 @@ use alloc::{boxed::Box, string::String};
 
 use io_free::io::Io;
 #[cfg(feature = "std")]
-use io_http::client::{HttpClient, HttpClientError, HttpClientStd};
+use io_http::client::{HTTP_READ_TIMEOUT, HttpClient, HttpClientError, HttpClientStd};
 use io_http::{
     coroutine::{Http, HttpSendError, http_send_error},
     rfc9110::request::HttpRequest,
@@ -61,7 +60,6 @@ use io_http::{
 use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::SecretString;
 use serde::de::DeserializeOwned;
-use thiserror::Error;
 
 use crate::v1::{
     rest::{
@@ -128,26 +126,42 @@ use crate::v1::{
 /// The vocabulary token every client method runs with.
 pub const IO: Io<Http> = Io::new();
 
-/// How long a read of [`GpeopleClientStd`] waits for the server, by
-/// default: 60 s, as across the family.
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-pub const GPEOPLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// Errors returned by the client surfaces.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum GpeopleClientError {
     /// A People exchange failed.
-    #[error(transparent)]
-    Send(#[from] GpeopleSendError),
+    Send(GpeopleSendError),
     /// The implementor's own transport failed.
     ///
     /// [`GpeopleClientStd`] answers its network failures to the
     /// coroutine, so they come back in its error; this variant is for
     /// failures outside any coroutine, such as a JNI upcall or a
     /// runtime-specific socket error.
-    #[error(transparent)]
     Transport(Box<dyn core::error::Error + Send + Sync>),
+}
+
+impl fmt::Display for GpeopleClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => fmt::Display::fmt(err, f),
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl core::error::Error for GpeopleClientError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => err.source(),
+            Self::Transport(err) => err.source(),
+        }
+    }
+}
+
+impl From<GpeopleSendError> for GpeopleClientError {
+    fn from(err: GpeopleSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 impl GpeopleClientError {
@@ -604,7 +618,8 @@ gpeople_client_methods! {
 /// Optional settings for [`GpeopleClientStd`].
 ///
 /// The default uses the TLS backend default, resolves the proxy from the
-/// environment and waits [`GPEOPLE_READ_TIMEOUT`] for a read.
+/// environment and waits io-http's [`HTTP_READ_TIMEOUT`], 60 s, for a
+/// read.
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 #[derive(Clone, Debug)]
@@ -627,7 +642,7 @@ impl Default for GpeopleClientStdOptions {
         Self {
             tls: Tls::default(),
             proxy: Proxy::default(),
-            read_timeout: Some(GPEOPLE_READ_TIMEOUT),
+            read_timeout: Some(HTTP_READ_TIMEOUT),
         }
     }
 }
@@ -971,5 +986,42 @@ mod tests {
         let debug = format!("{client:?}");
 
         assert!(!debug.contains("s3cr3t"), "{debug}");
+    }
+
+    /// Each message of an error's chain says its own level only: none
+    /// repeats the message of a source below it, which a caller prints
+    /// by walking `source()`.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        use alloc::string::ToString;
+        use core::error::Error;
+
+        let json = || serde_json::from_str::<u8>("x").unwrap_err();
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let url = || url::Url::parse("no scheme").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(GpeopleSendError::Send(lost())),
+            Box::new(GpeopleSendError::SerializeRequest(json())),
+            Box::new(GpeopleSendError::ParseResponse(json())),
+            Box::new(GpeopleSendError::ParseUrl(url())),
+            Box::new(GpeopleClientError::from(GpeopleSendError::Send(lost()))),
+            Box::new(GpeopleClientError::Transport(Box::new(
+                HttpClientError::Send(lost()),
+            ))),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
     }
 }

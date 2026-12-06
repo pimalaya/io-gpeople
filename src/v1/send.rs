@@ -41,6 +41,7 @@
 use core::fmt;
 
 use alloc::{
+    boxed::Box,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -59,7 +60,6 @@ use io_http::{
 use log::{debug, trace};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use thiserror::Error;
 use url::Url;
 
 /// Base URL for the Google People API v1.
@@ -127,34 +127,67 @@ impl<'de> Deserialize<'de> for GpeopleNoResponse {
 }
 
 /// Errors that can occur during a People exchange.
-#[derive(Error)]
 pub enum GpeopleSendError {
     /// The HTTP exchange failed: the connection could not open
     /// ([`HttpSendError::Connect`]), was lost ([`HttpSendError::Net`]),
     /// or the response could not be read; or the request was refused
     /// before any byte of it was sent ([`HttpSendError::is_refused`]),
     /// its head apart, which fails with [`Self::InvalidRequest`].
-    #[error("People HTTP request failed: {0}")]
-    Send(#[from] HttpSendError),
+    Send(HttpSendError),
     /// The request body could not be serialized to JSON.
-    #[error("People request serialization failed: {0}")]
-    SerializeRequest(#[source] serde_json::Error),
+    SerializeRequest(serde_json::Error),
     /// The response body could not be deserialized from JSON.
-    #[error("People response parsing failed: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The request URL could not be built.
-    #[error("People URL parsing failed: {0}")]
-    ParseUrl(#[from] url::ParseError),
+    ParseUrl(url::ParseError),
     /// A request parameter was refused before anything was asked.
-    #[error("Invalid People request: {0}")]
     InvalidRequest(String),
     /// The API returned a non-2xx status with an error envelope.
-    #[error("{0}")]
-    Api(GpeopleApiError),
+    Api(Box<GpeopleApiError>),
     /// The server answered with a redirect, to this URL, which is never
     /// followed.
-    #[error("People server returned an unexpected redirect to {}", HttpUrlLog(.0.as_str()))]
     UnexpectedRedirect(Url),
+}
+
+impl fmt::Display for GpeopleSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(_) => write!(f, "People HTTP request failed"),
+            Self::SerializeRequest(_) => write!(f, "People request serialization failed"),
+            Self::ParseResponse(_) => write!(f, "People response parsing failed"),
+            Self::ParseUrl(_) => write!(f, "People URL parsing failed"),
+            Self::InvalidRequest(reason) => write!(f, "Invalid People request: {reason}"),
+            Self::Api(err) => fmt::Display::fmt(err, f),
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(f, "People server returned an unexpected redirect to {url}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for GpeopleSendError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::SerializeRequest(err) | Self::ParseResponse(err) => Some(err),
+            Self::ParseUrl(err) => Some(err),
+            Self::Api(err) => err.source(),
+            Self::InvalidRequest(_) | Self::UnexpectedRedirect(_) => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for GpeopleSendError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<url::ParseError> for GpeopleSendError {
+    fn from(err: url::ParseError) -> Self {
+        Self::ParseUrl(err)
+    }
 }
 
 impl fmt::Debug for GpeopleSendError {
@@ -178,7 +211,7 @@ impl GpeopleSendError {
     /// Return the API error when People answered with a non-2xx status.
     pub fn api(&self) -> Option<&GpeopleApiError> {
         match self {
-            Self::Api(err) => Some(err),
+            Self::Api(err) => Some(err.as_ref()),
             _ => None,
         }
     }
@@ -221,8 +254,7 @@ impl GpeopleSendError {
 /// `{"error":{"code":400,"message":"...","errors":[{"reason":"failedPrecondition",...}],"status":"FAILED_PRECONDITION","details":[{"reason":"EXPIRED_SYNC_TOKEN",...}]}}`;
 /// the reasons and statuses are kept so callers match on codes rather
 /// than on the message text.
-#[derive(Debug, Clone, Default, Eq, PartialEq, Error)]
-#[error("People API returned HTTP {status}: {message}")]
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct GpeopleApiError {
     /// The effective status code: `error.code` when present, the HTTP
     /// status otherwise.
@@ -238,11 +270,29 @@ pub struct GpeopleApiError {
     /// The reasons of `error.details[]` (`google.rpc.ErrorInfo`), such
     /// as `EXPIRED_SYNC_TOKEN` or `RATE_LIMIT_EXCEEDED`.
     pub detail_reasons: Vec<String>,
+    /// The method of the refused request, as sent: [`gpeople_send`]
+    /// fills it in, [`Self::parse`] leaves it empty.
+    pub method: String,
 }
+
+impl fmt::Display for GpeopleApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            status, message, ..
+        } = self;
+
+        write!(f, "People API returned HTTP {status}: {message}")
+    }
+}
+
+impl core::error::Error for GpeopleApiError {}
 
 impl GpeopleApiError {
     /// Read the People error envelope out of a non-2xx answer, falling
     /// back to the raw body as message.
+    ///
+    /// It does not tell the method of the request: the exchange fills
+    /// it in.
     pub fn parse(http_status: u16, body: &[u8]) -> Self {
         let (status, message) = parse_api_error(http_status, body);
         let mut err = Self {
@@ -294,9 +344,19 @@ impl GpeopleApiError {
     }
 
     /// Return `true` if the request is worth sending again later: rate
-    /// limited ([`Self::is_rate_limited`]) or a transient 5xx.
+    /// limited ([`Self::is_rate_limited`]), whatever its method, since
+    /// Google took none of it; or a transient 5xx (500, 502, 503, 504) to
+    /// a safe method (GET, HEAD, OPTIONS, TRACE).
+    ///
+    /// A write answered by a 5xx may have landed, so it is not worth
+    /// sending again as it is: read the resource again first. An error
+    /// whose [`Self::method`] is empty, built by [`Self::parse`], reads
+    /// as a write.
     pub fn is_retryable(&self) -> bool {
-        self.is_rate_limited() || matches!(self.status, 500 | 502 | 503 | 504)
+        let transient = matches!(self.status, 500 | 502 | 503 | 504);
+        let safe = matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+
+        self.is_rate_limited() || (transient && safe)
     }
 
     /// Return `true` if the target of the request does not exist (404).
@@ -411,6 +471,7 @@ async fn gpeople_exchange<V: Yields<HttpSend>>(
     request: HttpRequest,
 ) -> Result<HttpResponse, GpeopleSendError> {
     let url = request.url.clone();
+    let method = request.method.clone();
 
     debug!("send people request");
     trace!("url: {}", HttpUrlLog(url.as_str()));
@@ -428,8 +489,9 @@ async fn gpeople_exchange<V: Yields<HttpSend>>(
     }
 
     if !response.status.is_success() {
-        let err = GpeopleApiError::parse(*response.status, &response.body);
-        return Err(GpeopleSendError::Api(err));
+        let mut err = GpeopleApiError::parse(*response.status, &response.body);
+        err.method = method;
+        return Err(GpeopleSendError::Api(Box::new(err)));
     }
 
     Ok(response)

@@ -17,28 +17,25 @@ This repository follows [Cairn](https://github.com/pimalaya/cairn): a living spe
 
 ## Feature matrix
 
-io-gpeople follows the standard layered split (no_std resource types, the I/O-free coroutines behind the `client` feature, then the std client behind the `std` feature, implying `client`), plus a vendored switch compiling the TLS dependencies from source:
+io-gpeople follows the standard layered split: no_std resource types, the I/O-free coroutines and the client trait pair behind the `client` feature, then the std client behind the `std` feature, implying `client`, plus `vcard` for the vCard projection. The crate picks no TLS provider: an application enables one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 ```sh
-cargo build --no-default-features                        # resource types only, no std leak
-cargo build --no-default-features --features client      # coroutines, still no_std
-cargo build --no-default-features --features std         # light client, no TLS deps
-cargo build                                              # full client (rustls-ring by default)
-cargo build --no-default-features --features rustls-aws  # full client, aws-lc-rs crypto
-cargo build --no-default-features --features native-tls  # full client, platform TLS
-cargo build --features vendored                          # vendored TLS dependencies
+cargo build --no-default-features                    # resource types only, no std leak
+cargo build --no-default-features --features client  # coroutines and client traits, still no_std
+cargo build                                          # std client (client + std)
+cargo build --features vcard                         # plus the vCard projection
 ```
 
 ## Tests
 
-The default suite is fully offline: every coroutine is driven against an in-memory stream replaying a canned HTTP response, so no network access nor OAuth token is required.
+The default suite is fully offline: every coroutine runs against a scripted host or inside io-http's real layer over a canned HTTP response, so no network access nor OAuth token is required.
 
 ```sh
-cargo test
+cargo test --all-features
 ```
 
-tests/people.rs is an ignored end-to-end test walking the whole CRUD surface against the live People API. It needs a TLS feature and a `GPEOPLE_ACCESS_TOKEN` environment variable, and it deletes everything it creates:
+tests/people.rs is an ignored end-to-end test walking the whole CRUD surface against the live People API. It needs a `GPEOPLE_ACCESS_TOKEN` environment variable (or a service account key, see its header), and it deletes everything it creates:
 
 ```sh
-GPEOPLE_ACCESS_TOKEN=<token> cargo test --test people -- --include-ignored
+GPEOPLE_ACCESS_TOKEN=<token> cargo test --features vcard --test people -- --include-ignored
 ```

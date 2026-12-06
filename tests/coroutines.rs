@@ -797,6 +797,46 @@ fn an_expired_sync_token_is_told_by_its_code() {
     assert!(!other.is_sync_token_expired());
 }
 
+/// A 5xx may follow a write that landed: only a safe method is worth
+/// sending again on it, while a rate limit is worth it for any method.
+#[test]
+fn a_5xx_is_worth_sending_again_only_to_a_safe_method() {
+    let unavailable = || {
+        json_response(
+            "503 Service Unavailable",
+            r#"{"error":{"code":503,"message":"backend error"}}"#,
+        )
+    };
+    let fields = [GpeoplePersonField::Names];
+
+    let (_, ret) = exchange(
+        gpeople_person_get(IO, &auth(), "people/me", &fields, &[]),
+        &unavailable(),
+    );
+    let err = ret.unwrap_err();
+    assert_eq!(err.api().unwrap().method, "GET");
+    assert!(err.is_retryable());
+
+    let (_, ret) = exchange(
+        gpeople_contact_delete(IO, &auth(), "people/c1"),
+        &unavailable(),
+    );
+    let err = ret.unwrap_err();
+    assert_eq!(err.api().unwrap().method, "DELETE");
+    assert!(!err.is_retryable());
+
+    let throttled = json_response(
+        "429 Too Many Requests",
+        r#"{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}"#,
+    );
+    let (_, ret) = exchange(gpeople_contact_delete(IO, &auth(), "people/c1"), &throttled);
+    assert!(ret.unwrap_err().is_retryable());
+
+    let parsed = GpeopleApiError::parse(503, b"");
+    assert!(parsed.method.is_empty());
+    assert!(!parsed.is_retryable());
+}
+
 #[test]
 fn rate_limits_are_told_by_their_codes() {
     let minute = GpeopleApiError::parse(
