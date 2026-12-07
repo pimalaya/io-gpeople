@@ -1,3 +1,5 @@
+//! # People API v1 resources
+//!
 //! People API v1 resources: each method is a file and each resource a
 //! module, mirroring the reference tree.
 //!

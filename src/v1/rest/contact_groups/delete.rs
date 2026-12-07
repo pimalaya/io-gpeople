@@ -1,4 +1,4 @@
-//! Delete a People contact group (`contactGroups.delete`).
+//! # Delete a People contact group (`contactGroups.delete`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/contactGroups/delete>
 

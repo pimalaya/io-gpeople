@@ -1,4 +1,4 @@
-//! Get a batch of People contact groups (`contactGroups.batchGet`).
+//! # Get a batch of People contact groups (`contactGroups.batchGet`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/contactGroups/batchGet>
 

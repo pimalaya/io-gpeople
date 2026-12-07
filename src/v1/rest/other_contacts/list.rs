@@ -1,3 +1,5 @@
+//! # List the other contacts (`otherContacts.list`)
+//!
 //! List the authenticated user's "Other contacts"
 //! (`otherContacts.list`).
 //!

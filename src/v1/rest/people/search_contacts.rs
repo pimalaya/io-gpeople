@@ -1,4 +1,4 @@
-//! Search the People contacts (`people.searchContacts`).
+//! # Search the People contacts (`people.searchContacts`)
 //!
 //! Matches prefix phrases of the fields on a contact. Recently mutated
 //! data may not appear until the server-side cache is refreshed; see the

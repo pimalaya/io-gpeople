@@ -1,3 +1,5 @@
+//! # Persons (`people`)
+//!
 //! People persons (`people`): get, getBatchGet, createContact,
 //! updateContact, deleteContact, updateContactPhoto,
 //! deleteContactPhoto, batchCreateContacts, batchUpdateContacts,

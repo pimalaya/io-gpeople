@@ -1,4 +1,4 @@
-//! Update a batch of People contacts (`people.batchUpdateContacts`).
+//! # Update a batch of People contacts (`people.batchUpdateContacts`)
 //!
 //! Each person must carry its server-assigned resource name and the etag
 //! from the latest read.

@@ -1,4 +1,4 @@
-//! Search the domain directory people (`people.searchDirectoryPeople`).
+//! # Search the domain directory people (`people.searchDirectoryPeople`)
 //!
 //! Google Workspace only: requires a domain-wide directory.
 //!

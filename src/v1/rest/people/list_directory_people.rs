@@ -1,4 +1,4 @@
-//! List the domain directory people (`people.listDirectoryPeople`).
+//! # List the domain directory people (`people.listDirectoryPeople`)
 //!
 //! Google Workspace only: requires a domain-wide directory.
 //!

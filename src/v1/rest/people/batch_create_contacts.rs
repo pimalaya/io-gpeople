@@ -1,4 +1,4 @@
-//! Create a batch of People contacts (`people.batchCreateContacts`).
+//! # Create a batch of People contacts (`people.batchCreateContacts`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/batchCreateContacts>
 

@@ -1,4 +1,4 @@
-//! Delete a batch of People contacts (`people.batchDeleteContacts`).
+//! # Delete a batch of People contacts (`people.batchDeleteContacts`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/batchDeleteContacts>
 

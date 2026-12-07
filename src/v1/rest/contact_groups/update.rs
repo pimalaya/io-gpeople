@@ -1,4 +1,4 @@
-//! Update a People contact group (`contactGroups.update`).
+//! # Update a People contact group (`contactGroups.update`)
 //!
 //! The group must carry its server-assigned resource name and the etag
 //! from the latest read; every field named in the update mask is fully

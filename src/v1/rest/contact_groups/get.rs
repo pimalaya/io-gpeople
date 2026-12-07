@@ -1,4 +1,4 @@
-//! Get a People contact group (`contactGroups.get`).
+//! # Get a People contact group (`contactGroups.get`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/contactGroups/get>
 

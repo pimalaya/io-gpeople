@@ -1,4 +1,4 @@
-//! People API v1.
+//! # People API v1
 //!
 //! `rest` mirrors the REST resource tree (`people`, `contactGroups`,
 //! `otherContacts`); `send` holds the shared request primitives, and

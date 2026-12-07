@@ -1,3 +1,5 @@
+//! # Std client
+//!
 //! Std client: list the authenticated user's connections.
 //!
 //! Lists the contacts (connections) with their names, and prints each
@@ -14,7 +16,7 @@
 use std::env;
 
 use io_gpeople::v1::{
-    client::{GpeopleClient, GpeopleClientStd},
+    client::{GpeopleClient, std::GpeopleClientStd},
     rest::people::GpeoplePersonField,
 };
 use secrecy::SecretString;

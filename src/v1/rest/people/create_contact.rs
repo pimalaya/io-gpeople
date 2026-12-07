@@ -1,4 +1,4 @@
-//! Create a People contact (`people.createContact`).
+//! # Create a People contact (`people.createContact`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/createContact>
 

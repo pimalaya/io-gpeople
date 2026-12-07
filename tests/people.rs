@@ -1,3 +1,5 @@
+//! # People live suite
+//!
 //! End-to-end People API test.
 //!
 //! Exercises the whole CRUD surface (contacts, contact photos, contact
@@ -58,7 +60,7 @@ use base64_codec::codec::Base64Codec;
 #[cfg(feature = "vcard")]
 use io_gpeople::v1::rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS;
 use io_gpeople::v1::{
-    client::{GpeopleClient, GpeopleClientStd},
+    client::{GpeopleClient, std::GpeopleClientStd},
     rest::{
         contact_groups::{GpeopleContactGroup, GpeopleGroupField},
         other_contacts::list::GpeopleOtherContactListParams,

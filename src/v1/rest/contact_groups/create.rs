@@ -1,4 +1,4 @@
-//! Create a People contact group (`contactGroups.create`).
+//! # Create a People contact group (`contactGroups.create`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/contactGroups/create>
 

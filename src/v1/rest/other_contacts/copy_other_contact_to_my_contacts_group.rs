@@ -1,3 +1,5 @@
+//! # Copy an other contact (`otherContacts.copyOtherContactToMyContactsGroup`)
+//!
 //! Copy an "Other contact" to the user's "myContacts" group
 //! (`otherContacts.copyOtherContactToMyContactsGroup`).
 //!

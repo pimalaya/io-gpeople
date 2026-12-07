@@ -1,4 +1,4 @@
-//! Delete a People contact's photo (`people.deleteContactPhoto`).
+//! # Delete a People contact's photo (`people.deleteContactPhoto`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/deleteContactPhoto>
 

@@ -1,4 +1,4 @@
-//! Get a batch of People persons (`people.getBatchGet`).
+//! # Get a batch of People persons (`people.getBatchGet`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/getBatchGet>
 

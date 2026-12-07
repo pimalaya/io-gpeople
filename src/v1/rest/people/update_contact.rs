@@ -1,4 +1,4 @@
-//! Update a People contact (`people.updateContact`).
+//! # Update a People contact (`people.updateContact`)
 //!
 //! The person must carry its server-assigned resource name and an etag;
 //! every field named in the update mask is fully replaced.

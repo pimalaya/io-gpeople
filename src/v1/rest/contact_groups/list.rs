@@ -1,4 +1,4 @@
-//! List the People contact groups (`contactGroups.list`).
+//! # List the People contact groups (`contactGroups.list`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/contactGroups/list>
 

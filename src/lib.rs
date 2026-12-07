@@ -33,10 +33,13 @@
 //!    [`GpeopleClient`](v1::client::GpeopleClient) and
 //!    [`GpeopleClientAsync`](v1::client::GpeopleClientAsync) trait pair,
 //!    every method a default over `run`, with no std; and, under the
-//!    `std` feature (implying `client`),
-//!    [`GpeopleClientStd`](v1::client::GpeopleClientStd), io-http's
+//!    `std` feature (implying `connect`, which implies `client`),
+//!    [`GpeopleClientStd`](v1::client::std::GpeopleClientStd), io-http's
 //!    blocking client over pimalaya-stream's `NetHost`. The crate picks
 //!    no TLS provider: the application enables one on pimalaya-stream.
+//!    Its options,
+//!    [`GpeopleClientOptions`](v1::client::connect::GpeopleClientOptions),
+//!    need no runtime: the `connect` feature gives them alone.
 //!
 //! The `vcard` feature adds the vCard projection of a person and back,
 //! in `v1::rest::people::vcard`.
@@ -204,6 +207,4 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(all(test, feature = "client"))]
-mod script;
 pub mod v1;

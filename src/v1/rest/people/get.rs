@@ -1,4 +1,4 @@
-//! Get a People person (`people.get`).
+//! # Get a People person (`people.get`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/get>
 

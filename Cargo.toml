@@ -19,7 +19,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["client", "std"]
 client = ["dep:base64-codec", "dep:io-free", "dep:io-http", "io-http/client", "io-http/serde", "dep:log", "dep:secrecy", "dep:url"]
-std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net"]
+connect = ["client", "dep:pimalaya-stream", "pimalaya-stream/std"]
+std = ["connect", "io-http/std", "pimalaya-stream/net"]
 vcard = ["dep:vcard-rs"]
 
 [[example]]
@@ -30,7 +31,7 @@ required-features = ["std"]
 [[test]]
 name = "client"
 path = "tests/client.rs"
-required-features = ["std"]
+required-features = ["client"]
 
 [[test]]
 name = "coroutines"
@@ -41,6 +42,16 @@ required-features = ["client"]
 name = "people"
 path = "tests/people.rs"
 required-features = ["std"]
+
+[[test]]
+name = "send"
+path = "tests/send.rs"
+required-features = ["client"]
+
+[[test]]
+name = "vcard"
+path = "tests/vcard.rs"
+required-features = ["vcard"]
 
 [dev-dependencies]
 env_logger = "0.11"

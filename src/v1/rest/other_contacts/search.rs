@@ -1,3 +1,5 @@
+//! # Search the other contacts (`otherContacts.search`)
+//!
 //! Search the authenticated user's "Other contacts"
 //! (`otherContacts.search`).
 //!

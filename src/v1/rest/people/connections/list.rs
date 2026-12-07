@@ -1,3 +1,5 @@
+//! # List the contacts of a user (`people.connections.list`)
+//!
 //! List the authenticated user's contacts
 //! (`people.connections.list`).
 //!

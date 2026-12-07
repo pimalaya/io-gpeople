@@ -1,4 +1,4 @@
-//! Delete a People contact (`people.deleteContact`).
+//! # Delete a People contact (`people.deleteContact`)
 //!
 //! <https://developers.google.com/people/api/rest/v1/people/deleteContact>
 

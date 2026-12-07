@@ -1,4 +1,4 @@
-//! The exchange every People coroutine runs.
+//! # The exchange every People coroutine runs
 //!
 //! [`gpeople_request`], [`gpeople_request_json`] and
 //! [`gpeople_request_with`] build the authorized request (the
@@ -18,7 +18,7 @@
 //! # #[cfg(feature = "std")]
 //! # fn main() {
 //! use io_gpeople::v1::{
-//!     client::{GpeopleClient, GpeopleClientStd, IO},
+//!     client::{GpeopleClient, IO, std::GpeopleClientStd},
 //!     send::{gpeople_api_url, gpeople_request, gpeople_send},
 //! };
 //! use secrecy::SecretString;
@@ -66,79 +66,8 @@ use url::Url;
 /// Base URL for the Google People API v1.
 pub const GPEOPLE_API_BASE: &str = "https://people.googleapis.com/v1/";
 
-/// The People API URL of `segments` under [`GPEOPLE_API_BASE`], each one
-/// percent-encoded as a single path segment, so that an identifier can
-/// never read as a path separator, a query or a fragment. A method rides
-/// on the last segment (`people:batchGet`).
-///
-/// A segment the URL would drop or resolve names no resource and is
-/// refused: an empty one, `.`, `..`, or one holding a tab or a line
-/// break.
-pub fn gpeople_api_url(segments: &[&str]) -> Result<Url, GpeopleSendError> {
-    http_url_build(GPEOPLE_API_BASE, segments).map_err(|err| match err {
-        HttpUrlBuildError::InvalidBaseUrl(err, _) => GpeopleSendError::ParseUrl(err),
-        HttpUrlBuildError::InvalidSegment(segment) => {
-            let reason = format!("path segment {segment:?} would not reach the server");
-            GpeopleSendError::InvalidRequest(reason)
-        }
-    })
-}
-
-/// Joins field mask values into the comma-separated string the People
-/// API expects for a `personFields`-style mask.
-///
-/// A value that is not a unit enum variant or a scalar is refused.
-pub fn to_field_mask<T: Serialize>(fields: &[T]) -> Result<String, GpeopleSendError> {
-    let names: Vec<String> = http_query_field_serialize("", fields)?
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-
-    Ok(names.join(","))
-}
-
-/// The People API URL of the `<collection>/<id>` resource name, then `tail`
-/// (a `:method`, a `/sub:method` or nothing), the id one encoded segment.
-pub(crate) fn resource_url(
-    collection: &str,
-    resource_name: &str,
-    tail: &str,
-) -> Result<Url, GpeopleSendError> {
-    let invalid = || {
-        let err = format!("Resource name {resource_name:?} is not {collection}/<id>");
-        GpeopleSendError::InvalidRequest(err)
-    };
-
-    let id = resource_name
-        .strip_prefix(collection)
-        .and_then(|name| name.strip_prefix('/'))
-        .filter(|id| !matches!(*id, "" | "." | ".."))
-        .ok_or_else(invalid)?;
-
-    let mut tail = tail.split('/');
-    let last = format!("{id}{}", tail.next().unwrap_or_default());
-    let segments = [collection, last.as_str()].into_iter().chain(tail);
-
-    http_url_build(GPEOPLE_API_BASE, segments).map_err(|err| match err {
-        HttpUrlBuildError::InvalidBaseUrl(err, _) => GpeopleSendError::ParseUrl(err),
-        HttpUrlBuildError::InvalidSegment(_) => invalid(),
-    })
-}
-
-/// Placeholder response type for People API operations that return no body
-/// (e.g. DELETE).
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub struct GpeopleNoResponse;
-
-impl<'de> Deserialize<'de> for GpeopleNoResponse {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
-        Ok(Self)
-    }
-}
+/// Maximum length of a summarised error body, in characters.
+const SUMMARY_LEN: usize = 200;
 
 /// Errors that can occur during a People exchange.
 pub enum GpeopleSendError {
@@ -161,6 +90,47 @@ pub enum GpeopleSendError {
     /// The server answered with a redirect, to this URL, which is never
     /// followed.
     UnexpectedRedirect(Url),
+}
+
+impl GpeopleSendError {
+    /// Return the API error when People answered with a non-2xx status.
+    pub fn api(&self) -> Option<&GpeopleApiError> {
+        match self {
+            Self::Api(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Return the HTTP status code if this is an [`GpeopleSendError::Api`]
+    /// error, otherwise `None`.
+    pub fn status(&self) -> Option<u16> {
+        self.api().map(|err| err.status)
+    }
+
+    /// Return `true` if the error is an API error worth retrying later
+    /// ([`GpeopleApiError::is_retryable`]).
+    pub fn is_retryable(&self) -> bool {
+        self.api().is_some_and(GpeopleApiError::is_retryable)
+    }
+
+    /// Return `true` if the error is a rate limit answer
+    /// ([`GpeopleApiError::is_rate_limited`]).
+    pub fn is_rate_limited(&self) -> bool {
+        self.api().is_some_and(GpeopleApiError::is_rate_limited)
+    }
+
+    /// Return `true` if the target of the request does not exist (404).
+    pub fn is_not_found(&self) -> bool {
+        self.status() == Some(404)
+    }
+
+    /// Return `true` if a sync token was refused as expired
+    /// ([`GpeopleApiError::is_sync_token_expired`]): the caller must
+    /// start over with a full listing, without a sync token.
+    pub fn is_sync_token_expired(&self) -> bool {
+        self.api()
+            .is_some_and(GpeopleApiError::is_sync_token_expired)
+    }
 }
 
 impl fmt::Display for GpeopleSendError {
@@ -227,47 +197,6 @@ impl fmt::Debug for GpeopleSendError {
     }
 }
 
-impl GpeopleSendError {
-    /// Return the API error when People answered with a non-2xx status.
-    pub fn api(&self) -> Option<&GpeopleApiError> {
-        match self {
-            Self::Api(err) => Some(err.as_ref()),
-            _ => None,
-        }
-    }
-
-    /// Return the HTTP status code if this is an [`GpeopleSendError::Api`]
-    /// error, otherwise `None`.
-    pub fn status(&self) -> Option<u16> {
-        self.api().map(|err| err.status)
-    }
-
-    /// Return `true` if the error is an API error worth retrying later
-    /// ([`GpeopleApiError::is_retryable`]).
-    pub fn is_retryable(&self) -> bool {
-        self.api().is_some_and(GpeopleApiError::is_retryable)
-    }
-
-    /// Return `true` if the error is a rate limit answer
-    /// ([`GpeopleApiError::is_rate_limited`]).
-    pub fn is_rate_limited(&self) -> bool {
-        self.api().is_some_and(GpeopleApiError::is_rate_limited)
-    }
-
-    /// Return `true` if the target of the request does not exist (404).
-    pub fn is_not_found(&self) -> bool {
-        self.status() == Some(404)
-    }
-
-    /// Return `true` if a sync token was refused as expired
-    /// ([`GpeopleApiError::is_sync_token_expired`]): the caller must
-    /// start over with a full listing, without a sync token.
-    pub fn is_sync_token_expired(&self) -> bool {
-        self.api()
-            .is_some_and(GpeopleApiError::is_sync_token_expired)
-    }
-}
-
 /// The People error envelope, read from a non-2xx answer.
 ///
 /// Google answers errors as
@@ -294,18 +223,6 @@ pub struct GpeopleApiError {
     /// fills it in, [`Self::parse`] leaves it empty.
     pub method: String,
 }
-
-impl fmt::Display for GpeopleApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            status, message, ..
-        } = self;
-
-        write!(f, "People API returned HTTP {status}: {message}")
-    }
-}
-
-impl core::error::Error for GpeopleApiError {}
 
 impl GpeopleApiError {
     /// Read the People error envelope out of a non-2xx answer, falling
@@ -392,6 +309,92 @@ impl GpeopleApiError {
     /// <https://developers.google.com/people/api/rest/v1/people.connections/list>
     pub fn is_sync_token_expired(&self) -> bool {
         self.status == 410 || (self.status == 400 && self.has_reason("EXPIRED_SYNC_TOKEN"))
+    }
+}
+
+impl fmt::Display for GpeopleApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            status, message, ..
+        } = self;
+
+        write!(f, "People API returned HTTP {status}: {message}")
+    }
+}
+
+impl core::error::Error for GpeopleApiError {}
+
+/// The People API URL of `segments` under [`GPEOPLE_API_BASE`], each one
+/// percent-encoded as a single path segment, so that an identifier can
+/// never read as a path separator, a query or a fragment. A method rides
+/// on the last segment (`people:batchGet`).
+///
+/// A segment the URL would drop or resolve names no resource and is
+/// refused: an empty one, `.`, `..`, or one holding a tab or a line
+/// break.
+pub fn gpeople_api_url(segments: &[&str]) -> Result<Url, GpeopleSendError> {
+    http_url_build(GPEOPLE_API_BASE, segments).map_err(|err| match err {
+        HttpUrlBuildError::InvalidBaseUrl(err, _) => GpeopleSendError::ParseUrl(err),
+        HttpUrlBuildError::InvalidSegment(segment) => {
+            let reason = format!("path segment {segment:?} would not reach the server");
+            GpeopleSendError::InvalidRequest(reason)
+        }
+    })
+}
+
+/// Joins field mask values into the comma-separated string the People
+/// API expects for a `personFields`-style mask.
+///
+/// A value that is not a unit enum variant or a scalar is refused.
+pub fn to_field_mask<T: Serialize>(fields: &[T]) -> Result<String, GpeopleSendError> {
+    let names: Vec<String> = http_query_field_serialize("", fields)?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+
+    Ok(names.join(","))
+}
+
+/// The People API URL of the `<collection>/<id>` resource name, then `tail`
+/// (a `:method`, a `/sub:method` or nothing), the id one encoded segment.
+pub(crate) fn resource_url(
+    collection: &str,
+    resource_name: &str,
+    tail: &str,
+) -> Result<Url, GpeopleSendError> {
+    let invalid = || {
+        let err = format!("Resource name {resource_name:?} is not {collection}/<id>");
+        GpeopleSendError::InvalidRequest(err)
+    };
+
+    let id = resource_name
+        .strip_prefix(collection)
+        .and_then(|name| name.strip_prefix('/'))
+        .filter(|id| !matches!(*id, "" | "." | ".."))
+        .ok_or_else(invalid)?;
+
+    let mut tail = tail.split('/');
+    let last = format!("{id}{}", tail.next().unwrap_or_default());
+    let segments = [collection, last.as_str()].into_iter().chain(tail);
+
+    http_url_build(GPEOPLE_API_BASE, segments).map_err(|err| match err {
+        HttpUrlBuildError::InvalidBaseUrl(err, _) => GpeopleSendError::ParseUrl(err),
+        HttpUrlBuildError::InvalidSegment(_) => invalid(),
+    })
+}
+
+/// Placeholder response type for People API operations that return no body
+/// (e.g. DELETE).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct GpeopleNoResponse;
+
+impl<'de> Deserialize<'de> for GpeopleNoResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
     }
 }
 
@@ -564,9 +567,6 @@ pub fn parse_api_error(http_status: u16, body: &[u8]) -> (u16, String) {
     }
 }
 
-/// Maximum length of a summarised error body, in characters.
-const SUMMARY_LEN: usize = 200;
-
 /// Boil a body that is not an error envelope down to one readable line.
 ///
 /// Google answers some errors with an HTML page rather than its JSON
@@ -627,182 +627,4 @@ fn gpeople_authorization(http_auth: &SecretString) -> Result<String, GpeopleSend
     }
 
     Ok(authorization)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{format, string::ToString, vec, vec::Vec};
-
-    use io_free::{io::Io, net::NetProfile};
-    use io_http::{
-        coroutine::{Http, HttpSendError, HttpYield},
-        rfc9110::request::HttpRequest,
-        rfc9112::send::Http11SendError,
-    };
-    use secrecy::SecretString;
-    use serde_json::Value;
-
-    use crate::{
-        script::*,
-        v1::send::{
-            GpeopleNoResponse, GpeopleSendError, gpeople_api_url, gpeople_request,
-            gpeople_request_with, gpeople_send,
-        },
-    };
-
-    const IO: Io<Http> = Io::new();
-
-    fn get(path: &[&str]) -> HttpRequest {
-        let auth = SecretString::from("Bearer fake-token");
-        let url = gpeople_api_url(path).unwrap();
-        gpeople_request(&auth, "GET", url).unwrap()
-    }
-
-    /// The request asked is the one built, with the default profile, the
-    /// host of its URL written by the host's serialiser.
-    #[test]
-    fn request_is_asked_as_built() {
-        let request = get(&["people", "me"]);
-        let run = script(gpeople_send::<_, Value>(IO, request), vec![ok(b"{}")]);
-        let wire = run.wire();
-
-        assert!(wire.starts_with("GET /v1/people/me HTTP/1.1\r\n"), "{wire}");
-        assert!(wire.contains("host: people.googleapis.com\r\n"), "{wire}");
-        assert!(
-            wire.contains("Authorization: Bearer fake-token\r\n"),
-            "{wire}"
-        );
-        assert!(wire.contains("Accept: application/json\r\n"), "{wire}");
-
-        let HttpYield::Send(params) = &run.asked[0] else {
-            panic!("expected one HttpSend");
-        };
-        assert_eq!(params.profile, NetProfile::default());
-    }
-
-    /// A method rides on the last segment, its colon kept.
-    #[test]
-    fn a_method_rides_on_the_last_segment() {
-        let url = gpeople_api_url(&["people:batchGet"]).unwrap();
-        assert_eq!(url.path(), "/v1/people:batchGet");
-
-        let url = gpeople_api_url(&["contactGroups", "a/b?c#d"]).unwrap();
-        assert_eq!(url.path(), "/v1/contactGroups/a%2Fb%3Fc%23d");
-
-        let err = gpeople_api_url(&["people", ".."]).unwrap_err();
-        assert!(
-            matches!(err, GpeopleSendError::InvalidRequest(_)),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn empty_success_body_reads_as_an_empty_object() {
-        let request = get(&["people", "c1:deleteContact"]);
-        let run = script(
-            gpeople_send::<_, GpeopleNoResponse>(IO, request),
-            vec![send(204, b"")],
-        );
-        assert_eq!(run.output.unwrap(), GpeopleNoResponse);
-
-        let request = get(&["people", "c1"]);
-        let run = script(gpeople_send::<_, Value>(IO, request), vec![send(200, b"")]);
-        assert_eq!(run.output.unwrap(), serde_json::json!({}));
-    }
-
-    /// A redirect is a value, never followed nor handed to the host to
-    /// decide; neither its message nor its `Debug` holds the userinfo or
-    /// the query values of the URL it names.
-    #[test]
-    fn redirect_returns_unexpected_redirect() {
-        let location = "https://alice:hunter2@other.example.com/v1/?token=s3cr3t";
-        let request = get(&["people", "me"]);
-        let reply = send_with(302, &[("Location", location)]);
-        let run = script(gpeople_send::<_, Value>(IO, request), vec![reply]);
-
-        assert!(run.decides().is_empty());
-
-        let err = run.output.unwrap_err();
-        let message = err.to_string();
-
-        assert!(
-            matches!(&err, GpeopleSendError::UnexpectedRedirect(url) if url.as_str() == location),
-            "{err:?}"
-        );
-        assert!(!message.contains("hunter2"), "{message}");
-        assert!(!message.contains("s3cr3t"), "{message}");
-        let shown = "https://[REDACTED]@other.example.com/v1/?token=[REDACTED]";
-        assert!(message.ends_with(shown), "{message}");
-
-        let debug = format!("{err:?}");
-        assert!(!debug.contains("hunter2"), "{debug}");
-        assert!(!debug.contains("s3cr3t"), "{debug}");
-        assert!(debug.contains(shown), "{debug}");
-    }
-
-    /// A 3xx carrying no location reads as its status.
-    #[test]
-    fn redirect_without_location_returns_api_error() {
-        let request = get(&["people", "me"]);
-        let run = script(gpeople_send::<_, Value>(IO, request), vec![send(302, b"")]);
-
-        assert_eq!(run.output.unwrap_err().status(), Some(302));
-    }
-
-    #[test]
-    fn host_failure_returns_send_error() {
-        let request = get(&["people", "me"]);
-        let reply = fail(HttpSendError::Send(Http11SendError::Eof));
-        let run = script(gpeople_send::<_, Value>(IO, request), vec![reply]);
-
-        assert!(matches!(
-            run.output.unwrap_err(),
-            GpeopleSendError::Send(HttpSendError::Send(Http11SendError::Eof))
-        ));
-    }
-
-    /// The token is checked where the request is built, before anything
-    /// is asked, and the error never quotes it.
-    #[test]
-    fn token_holding_a_control_character_is_refused() {
-        for token in [
-            "Bearer fake\r\nX-Injected: 1",
-            "Bearer fake\n",
-            "Bearer \0",
-            "Bearer fake\t",
-            "Bearer fake\u{7f}",
-        ] {
-            let auth = SecretString::from(token);
-            let url = gpeople_api_url(&["people", "me"]).unwrap();
-            let err = gpeople_request(&auth, "GET", url).unwrap_err();
-
-            assert!(
-                matches!(&err, GpeopleSendError::InvalidRequest(_)),
-                "{err:?}"
-            );
-            assert!(!err.to_string().contains("fake"), "{err}");
-        }
-    }
-
-    /// A method that is not a token is refused by the host's serialiser
-    /// and read as an invalid request, as one refused before it is asked.
-    #[test]
-    fn head_refused_by_the_host_is_an_invalid_request() {
-        use io_http::rfc9110::request::HttpRequestError;
-
-        let auth = SecretString::from("Bearer fake-token");
-        let url = gpeople_api_url(&["people", "me"]).unwrap();
-        let request = gpeople_request_with(&auth, "GE T", url, None, Vec::new()).unwrap();
-        let refusal = HttpRequestError::InvalidMethod("GE T".into());
-        let reply = fail(HttpSendError::Send(Http11SendError::InvalidRequest(
-            refusal,
-        )));
-        let run = script(gpeople_send::<_, Value>(IO, request), vec![reply]);
-
-        assert!(
-            matches!(run.output, Err(GpeopleSendError::InvalidRequest(_))),
-            "{:?}",
-            run.output
-        );
-    }
 }

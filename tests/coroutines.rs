@@ -1,12 +1,13 @@
+//! # Coroutines
+//!
 //! Offline coverage of the coroutines: each one runs inside io-http's
 //! real layer over a canned response, so that the assertions hold on the
 //! exact bytes a host writes.
 
-mod common;
+mod scripted;
 
 use core::error::Error;
 
-use common::*;
 use io_gpeople::v1::{
     rest::{
         contact_groups::{
@@ -44,6 +45,11 @@ use io_http::rfc3986::query::{
 use secrecy::SecretString;
 use serde::Serialize;
 use url::Url;
+
+use crate::scripted::*;
+
+/// A person holding, in every enum a response fills, a value to come.
+const FUTURE_PERSON: &str = r#"{"resourceName":"people/c1","etag":"tag-1","metadata":{"sources":[{"type":"FUTURE_SOURCE","id":"1"}],"objectType":"FUTURE_OBJECT"},"names":[{"metadata":{"primary":true,"source":{"type":"FUTURE_SOURCE","id":"1","profileMetadata":{"objectType":"FUTURE_OBJECT"}}},"displayName":"Jane Doe"}],"nicknames":[{"value":"Janie","type":"FUTURE_NICKNAME"}],"biographies":[{"value":"a note","contentType":"FUTURE_CONTENT"}],"miscKeywords":[{"value":"vip","type":"FUTURE_KEYWORD"}],"ageRanges":[{"ageRange":"FUTURE_RANGE"}]}"#;
 
 /// The method and path a coroutine requests, its query left out.
 fn request_path<F: Future>(coroutine: F) -> String {
@@ -581,9 +587,6 @@ fn a_token_holding_a_line_break_never_reaches_the_wire() {
     assert!(reason.contains("Authorization"), "{reason}");
     assert!(!reason.contains("fake-token"), "{reason}");
 }
-
-/// A person holding, in every enum a response fills, a value to come.
-const FUTURE_PERSON: &str = r#"{"resourceName":"people/c1","etag":"tag-1","metadata":{"sources":[{"type":"FUTURE_SOURCE","id":"1"}],"objectType":"FUTURE_OBJECT"},"names":[{"metadata":{"primary":true,"source":{"type":"FUTURE_SOURCE","id":"1","profileMetadata":{"objectType":"FUTURE_OBJECT"}}},"displayName":"Jane Doe"}],"nicknames":[{"value":"Janie","type":"FUTURE_NICKNAME"}],"biographies":[{"value":"a note","contentType":"FUTURE_CONTENT"}],"miscKeywords":[{"value":"vip","type":"FUTURE_KEYWORD"}],"ageRanges":[{"ageRange":"FUTURE_RANGE"}]}"#;
 
 #[test]
 fn an_unknown_enum_value_does_not_fail_the_page() {

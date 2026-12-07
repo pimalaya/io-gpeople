@@ -1,4 +1,4 @@
-//! Update a People contact's photo (`people.updateContactPhoto`).
+//! # Update a People contact's photo (`people.updateContactPhoto`)
 //!
 //! Takes the raw photo bytes (JPEG or PNG) and base64-encodes them into
 //! the request.

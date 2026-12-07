@@ -1,3 +1,5 @@
+//! # Modify the members of a contact group (`contactGroups.members.modify`)
+//!
 //! Modify the members of a People contact group
 //! (`contactGroups.members.modify`).
 //!
