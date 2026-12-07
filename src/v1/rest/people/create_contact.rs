@@ -3,15 +3,14 @@
 //! <https://developers.google.com/people/api/rest/v1/people/createContact>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
-    query::{to_field_mask, to_field_pairs},
     rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request_json, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request_json, gpeople_send, to_field_mask},
 };
 
 /// I/O-free coroutine creating a contact from a whole person resource
@@ -36,9 +35,9 @@ pub async fn gpeople_contact_create<V: Yields<HttpSend>>(
     {
         let mut pairs = url.query_pairs_mut();
         if !person_fields.is_empty() {
-            pairs.append_pair("personFields", &to_field_mask(person_fields));
+            pairs.append_pair("personFields", &to_field_mask(person_fields)?);
         }
-        pairs.extend_pairs(to_field_pairs("sources", sources));
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
     }
 
     let request = gpeople_request_json(http_auth, "POST", url, person)?;

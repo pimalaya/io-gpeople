@@ -12,9 +12,8 @@ use serde::Serialize;
 use url::Url;
 
 use crate::v1::{
-    query::to_field_mask,
     rest::contact_groups::{GpeopleContactGroup, GpeopleGroupField},
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request_json, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request_json, gpeople_send, to_field_mask},
 };
 
 #[derive(Serialize)]
@@ -54,7 +53,7 @@ pub async fn gpeople_contact_group_create<V: Yields<HttpSend>>(
 
     let body = Request {
         contact_group: group,
-        read_group_fields: to_field_mask(read_group_fields),
+        read_group_fields: to_field_mask(read_group_fields)?,
     };
 
     let request = gpeople_request_json(http_auth, "POST", url, &body)?;

@@ -5,16 +5,15 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::v1::{
-    query::{to_field_mask, to_query_pairs},
     rest::contact_groups::{GpeopleContactGroup, GpeopleGroupField},
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// Optional query parameters for listing contact groups
@@ -68,9 +67,9 @@ pub async fn gpeople_contact_group_list<V: Yields<HttpSend>>(
     {
         let mut pairs = url.query_pairs_mut();
         if !group_fields.is_empty() {
-            pairs.append_pair("groupFields", &to_field_mask(group_fields));
+            pairs.append_pair("groupFields", &to_field_mask(group_fields)?);
         }
-        pairs.extend_pairs(to_query_pairs(params));
+        pairs.extend_pairs(http_query_serialize(params)?);
     }
 
     let request = gpeople_request(http_auth, "GET", url)?;

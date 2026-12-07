@@ -5,16 +5,15 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::v1::{
-    query::{to_field_mask, to_field_pairs},
     rest::people::{GpeoplePersonField, GpeoplePersonResponse, GpeopleReadSourceType},
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// People REST persons batch retrieval response (one entry per requested
@@ -57,11 +56,11 @@ pub async fn gpeople_person_batch_get<V: Yields<HttpSend>>(
 
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("personFields", &to_field_mask(person_fields));
+        pairs.append_pair("personFields", &to_field_mask(person_fields)?);
         for resource_name in resource_names {
             pairs.append_pair("resourceNames", resource_name);
         }
-        pairs.extend_pairs(to_field_pairs("sources", sources));
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
     }
 
     let request = gpeople_request(http_auth, "GET", url)?;

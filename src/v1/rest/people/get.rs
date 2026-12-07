@@ -3,14 +3,13 @@
 //! <https://developers.google.com/people/api/rest/v1/people/get>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 
 use crate::v1::{
-    query::{to_field_mask, to_field_pairs},
     rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
-    send::{GpeopleSendError, gpeople_request, gpeople_send, resource_url},
+    send::{GpeopleSendError, gpeople_request, gpeople_send, resource_url, to_field_mask},
 };
 
 /// I/O-free coroutine getting a person by full resource name
@@ -44,8 +43,8 @@ pub async fn gpeople_person_get<V: Yields<HttpSend>>(
 
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("personFields", &to_field_mask(person_fields));
-        pairs.extend_pairs(to_field_pairs("sources", sources));
+        pairs.append_pair("personFields", &to_field_mask(person_fields)?);
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
     }
 
     let request = gpeople_request(http_auth, "GET", url)?;

@@ -4,9 +4,10 @@
 
 mod common;
 
+use core::error::Error;
+
 use common::*;
 use io_gpeople::v1::{
-    query::{to_field_mask, to_query_pairs},
     rest::{
         contact_groups::{
             GpeopleContactGroup, GpeopleContactGroupType, GpeopleGroupField,
@@ -35,9 +36,14 @@ use io_gpeople::v1::{
             update_contact_photo::gpeople_contact_photo_update,
         },
     },
-    send::{GpeopleApiError, GpeopleSendError, parse_api_error},
+    send::{GpeopleApiError, GpeopleSendError, gpeople_api_url, parse_api_error, to_field_mask},
+};
+use io_http::rfc3986::query::{
+    HttpQuerySerializeError, http_query_field_serialize, http_query_serialize,
 };
 use secrecy::SecretString;
+use serde::Serialize;
+use url::Url;
 
 /// The method and path a coroutine requests, its query left out.
 fn request_path<F: Future>(coroutine: F) -> String {
@@ -909,16 +915,18 @@ fn joins_field_masks() {
         to_field_mask(&[
             GpeoplePersonField::Names,
             GpeoplePersonField::EmailAddresses
-        ]),
+        ])
+        .unwrap(),
         "names,emailAddresses"
     );
-    assert_eq!(to_field_mask::<GpeoplePersonField>(&[]), "");
+    assert_eq!(to_field_mask::<GpeoplePersonField>(&[]).unwrap(), "");
 }
 
-/// `None` and the false flag vanish; the slice expands into one repeated
-/// key per element; field names come from the serde rename.
+/// The whole request line of a listing: `None` and the false flag
+/// vanish, the slice gives one repeated key per element, the keys come
+/// from the serde renames. A listing with nothing set keeps its `?`.
 #[test]
-fn serializes_params_into_query_pairs() {
+fn writes_the_whole_query_of_a_listing() {
     let params = GpeopleConnectionListParams {
         page_size: Some(10),
         page_token: None,
@@ -930,24 +938,30 @@ fn serializes_params_into_query_pairs() {
             GpeopleReadSourceType::ReadSourceTypeProfile,
         ],
     };
+    let fields = [
+        GpeoplePersonField::Names,
+        GpeoplePersonField::EmailAddresses,
+    ];
+    let (request, ret) = exchange(
+        gpeople_connection_list(IO, &auth(), &fields, &params),
+        &json_response("200 OK", "{}"),
+    );
 
-    let pairs = to_query_pairs(&params);
+    ret.unwrap();
 
     assert_eq!(
-        pairs,
-        vec![
-            ("pageSize".to_string(), "10".to_string()),
-            ("syncToken".to_string(), "sync-1".to_string()),
-            (
-                "sources".to_string(),
-                "READ_SOURCE_TYPE_CONTACT".to_string()
-            ),
-            (
-                "sources".to_string(),
-                "READ_SOURCE_TYPE_PROFILE".to_string()
-            ),
-        ],
+        request_line(&request),
+        "GET /v1/people/me/connections?personFields=names%2CemailAddresses&pageSize=10&syncToken=sync-1&sources=READ_SOURCE_TYPE_CONTACT&sources=READ_SOURCE_TYPE_PROFILE"
     );
+
+    let (request, ret) = exchange(
+        gpeople_contact_group_list(IO, &auth(), &[], &Default::default()),
+        &json_response("200 OK", "{}"),
+    );
+
+    ret.unwrap();
+
+    assert_eq!(request_line(&request), "GET /v1/contactGroups?");
 }
 
 /// The request carries the credential as given, and the host of the
@@ -1015,4 +1029,54 @@ fn refuses_a_method_that_is_not_a_token() {
         matches!(output, Err(GpeopleSendError::InvalidRequest(_))),
         "{output:?}"
     );
+}
+
+/// No parameter of the crate holds a value the serializer refuses, so
+/// the refusal is provoked on the lines every call taking parameters
+/// builds its URL with: a struct of them, a single one, a field mask.
+#[test]
+fn refuses_a_parameter_the_query_cannot_carry() {
+    #[derive(Serialize)]
+    struct Params {
+        pair: (u32, u32),
+    }
+
+    fn list_url(params: &Params) -> Result<Url, GpeopleSendError> {
+        let mut url = gpeople_api_url(&["contactGroups"])?;
+        url.query_pairs_mut()
+            .extend_pairs(http_query_serialize(params)?);
+        Ok(url)
+    }
+
+    fn field_url(sources: &[(u32, u32)]) -> Result<Url, GpeopleSendError> {
+        let mut url = gpeople_api_url(&["people", "c1"])?;
+        url.query_pairs_mut()
+            .extend_pairs(http_query_field_serialize("sources", sources)?);
+        Ok(url)
+    }
+
+    fn mask_url(person_fields: &[(u32, u32)]) -> Result<Url, GpeopleSendError> {
+        let mut url = gpeople_api_url(&["people", "c1"])?;
+        url.query_pairs_mut()
+            .append_pair("personFields", &to_field_mask(person_fields)?);
+        Ok(url)
+    }
+
+    let cause = HttpQuerySerializeError::UnsupportedShape;
+    let refused = [
+        list_url(&Params { pair: (1, 2) }),
+        field_url(&[(1, 2)]),
+        mask_url(&[(1, 2)]),
+    ];
+
+    for ret in refused {
+        let err = ret.unwrap_err();
+
+        assert!(
+            matches!(&err, GpeopleSendError::InvalidRequest(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(err.to_string(), format!("Invalid People request: {cause}"));
+        assert!(err.source().is_none());
+    }
 }

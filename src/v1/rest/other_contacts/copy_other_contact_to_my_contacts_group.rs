@@ -12,9 +12,8 @@ use secrecy::SecretString;
 use serde::Serialize;
 
 use crate::v1::{
-    query::to_field_mask,
     rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
-    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url},
+    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url, to_field_mask},
 };
 
 #[derive(Serialize)]
@@ -62,8 +61,8 @@ pub async fn gpeople_other_contact_copy<V: Yields<HttpSend>>(
     let url = resource_url("otherContacts", resource_name, tail)?;
 
     let body = Request {
-        copy_mask: to_field_mask(copy_mask),
-        read_mask: to_field_mask(read_mask),
+        copy_mask: to_field_mask(copy_mask)?,
+        read_mask: to_field_mask(read_mask)?,
         sources,
     };
 

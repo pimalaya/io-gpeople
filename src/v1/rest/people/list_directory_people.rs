@@ -7,19 +7,21 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::query::{http_query_field_serialize, http_query_is_false, http_query_serialize},
+};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::v1::{
-    query::{to_field_mask, to_field_pairs, to_query_pairs},
     rest::people::{
         GpeopleDirectoryMergeSourceType, GpeopleDirectorySourceType, GpeoplePerson,
         GpeoplePersonField,
     },
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// Optional query parameters for listing directory people
@@ -34,7 +36,7 @@ pub struct GpeopleDirectoryListParams<'a> {
     /// Page token from a previous response, used to retrieve the next page.
     pub page_token: Option<&'a str>,
     /// When true, a `next_sync_token` is included in the final page response.
-    #[serde(skip_serializing_if = "crate::v1::query::is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub request_sync_token: bool,
     /// Sync token from a previous full listing, for incremental change fetch.
     pub sync_token: Option<&'a str>,
@@ -86,9 +88,9 @@ pub async fn gpeople_directory_list<V: Yields<HttpSend>>(
 
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("readMask", &to_field_mask(read_mask));
-        pairs.extend_pairs(to_field_pairs("sources", sources));
-        pairs.extend_pairs(to_query_pairs(params));
+        pairs.append_pair("readMask", &to_field_mask(read_mask)?);
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
+        pairs.extend_pairs(http_query_serialize(params)?);
     }
 
     let request = gpeople_request(http_auth, "GET", url)?;

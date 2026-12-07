@@ -97,9 +97,10 @@
 //! response fills reads a value it does not know as its `Unknown`
 //! variant, which a write leaves out. Field masks take
 //! `&[GpeoplePersonField]` / `&[GpeopleGroupField]` joined by
-//! `v1::query::to_field_mask`; list methods take a borrowed `*Params`
-//! struct flattened into query pairs by `v1::query`'s tiny no_std serde
-//! serializer.
+//! `v1::send::to_field_mask`; list methods take a borrowed `*Params`
+//! struct flattened into query pairs by io-http's
+//! `http_query_serialize`. A mask or a parameter the serializer refuses
+//! fails the call.
 //!
 //! ## Incremental sync
 //!
@@ -147,7 +148,7 @@
 //! use std::pin::pin;
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::ReadBufferNone,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
 //! };
@@ -179,7 +180,8 @@
 //! let params = Default::default();
 //! let io = Io::<Http>::new();
 //! let coroutine = pin!(gpeople_connection_list(io, &auth, &fields, &params));
-//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+//! let buffers = ReadBufferNone::default();
+//! let mut pump = Pump::<Http, _, _>::new(coroutine, buffers);
 //!
 //! let page = loop {
 //!     match pump.resume() {

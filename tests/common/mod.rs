@@ -15,7 +15,7 @@
 use std::{future::Future, pin::pin};
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer, ReadBuffers},
+    buffer::{HostBuffers, ReadBufferNone, ReadBuffers},
     io::Io,
     net::{Handle, Net, NetOutput, NetYield},
     pump::{Pump, PumpState},
@@ -141,7 +141,7 @@ pub fn layered<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, Vec<u8>)
 /// `None` when it asks a request.
 pub fn refused<F: Future>(coroutine: F) -> Option<F::Output> {
     let coroutine = pin!(coroutine);
-    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+    let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
 
     match pump.resume() {
         PumpState::Yielded { .. } => None,

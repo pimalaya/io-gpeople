@@ -15,9 +15,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::v1::{
-    query::to_field_mask,
     rest::contact_groups::{GpeopleContactGroupResponse, GpeopleGroupField},
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// People REST contact groups batch retrieval response (one entry per
@@ -61,7 +60,7 @@ pub async fn gpeople_contact_group_batch_get<V: Yields<HttpSend>>(
             pairs.append_pair("maxMembers", &max_members.to_string());
         }
         if !group_fields.is_empty() {
-            pairs.append_pair("groupFields", &to_field_mask(group_fields));
+            pairs.append_pair("groupFields", &to_field_mask(group_fields)?);
         }
     }
 

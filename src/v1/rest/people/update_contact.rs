@@ -10,14 +10,13 @@
 //! <https://developers.google.com/people/api/rest/v1/people/updateContact>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 
 use crate::v1::{
-    query::{to_field_mask, to_field_pairs},
     rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
-    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url},
+    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url, to_field_mask},
 };
 
 /// I/O-free coroutine updating a contact, replacing the masked fields
@@ -56,11 +55,11 @@ pub async fn gpeople_contact_update<V: Yields<HttpSend>>(
 
     {
         let mut pairs = url.query_pairs_mut();
-        pairs.append_pair("updatePersonFields", &to_field_mask(update_person_fields));
+        pairs.append_pair("updatePersonFields", &to_field_mask(update_person_fields)?);
         if !person_fields.is_empty() {
-            pairs.append_pair("personFields", &to_field_mask(person_fields));
+            pairs.append_pair("personFields", &to_field_mask(person_fields)?);
         }
-        pairs.extend_pairs(to_field_pairs("sources", sources));
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
     }
 
     let request = gpeople_request_json(http_auth, "PATCH", url, person)?;

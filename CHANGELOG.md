@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING**: Wrote every error by hand: the crate no longer depends on thiserror, and no error message repeats the message of the error it wraps, which `source()` alone returns, so a caller prints the whole cause by walking the source chain. `GpeopleSendError::Send`, `SerializeRequest`, `ParseResponse` and `ParseUrl` no longer print their cause; `GpeopleSendError::Api` and both `GpeopleClientError` variants stay transparent.
 - **BREAKING**: Changed `GpeopleApiError::is_retryable`, and `GpeopleSendError::is_retryable` with it, to key a 5xx on the request's method, which the new `GpeopleApiError::method` holds: a 5xx (500, 502, 503, 504) is worth sending again only to a safe method (GET, HEAD, OPTIONS, TRACE), since a write answered by one may have landed, while a rate limit stays worth it whatever the method. An error built by `GpeopleApiError::parse` carries no method and reads as a write. `GpeopleSendError::Api` now holds a `Box<GpeopleApiError>`, as io-msgraph's does, to keep the error small.
 - Raised the minimum supported Rust version from 1.89 to 1.92, the family's single MSRV, the threshold io-imap's and io-smtp's async clients need.
+- **BREAKING**: Removed the `v1::query` module (`to_query_pairs`, `to_field_pairs`, `is_false`, `QueryError`): the parameters serialize through io-http's `rfc3986::query` (`http_query_serialize`, `http_query_field_serialize`, `http_query_is_false`, `HttpQuerySerializeError`), which `client` turns on with io-http's `serde` feature. No URL changed.
+- **BREAKING**: Moved `to_field_mask` from `v1::query` to `v1::send` and changed it to return `Result<String, GpeopleSendError>`, failing with `InvalidRequest` on a value the query serializer refuses, where it returned an empty mask.
+- Changed the coroutines taking a field mask, `sources` or a parameter struct to fail with `GpeopleSendError::InvalidRequest` on a value the query serializer refuses, where the request went out with no query or an empty mask. No parameter of the crate holds such a value today.
 
 ### Added
 
@@ -33,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `GpeopleClientStd::http`, the HTTP client underneath, and `GpeopleClientStd::default_alpn`, the ALPN list a People TLS handshake offers (`["http/1.1"]`).
 - Added `v1::client::IO`, the vocabulary token every client method runs with.
 - Added `GpeopleClientError::http_send_error`, the `HttpSendError` an exchange failed with, found through the source chain, `None` for a request refused before any byte of it was sent.
+- Added `From<HttpQuerySerializeError> for GpeopleSendError`, giving `InvalidRequest`.
 
 ## [0.9.1] - 2026-11-24
 

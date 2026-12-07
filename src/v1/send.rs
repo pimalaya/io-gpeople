@@ -52,6 +52,7 @@ use io_http::{
     coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
     rfc3986::{
         path::{HttpUrlBuildError, http_url_build},
+        query::{HttpQuerySerializeError, http_query_field_serialize},
         redact::HttpUrlLog,
     },
     rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
@@ -81,6 +82,19 @@ pub fn gpeople_api_url(segments: &[&str]) -> Result<Url, GpeopleSendError> {
             GpeopleSendError::InvalidRequest(reason)
         }
     })
+}
+
+/// Joins field mask values into the comma-separated string the People
+/// API expects for a `personFields`-style mask.
+///
+/// A value that is not a unit enum variant or a scalar is refused.
+pub fn to_field_mask<T: Serialize>(fields: &[T]) -> Result<String, GpeopleSendError> {
+    let names: Vec<String> = http_query_field_serialize("", fields)?
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+
+    Ok(names.join(","))
 }
 
 /// The People API URL of the `<collection>/<id>` resource name, then `tail`
@@ -187,6 +201,12 @@ impl From<HttpSendError> for GpeopleSendError {
 impl From<url::ParseError> for GpeopleSendError {
     fn from(err: url::ParseError) -> Self {
         Self::ParseUrl(err)
+    }
+}
+
+impl From<HttpQuerySerializeError> for GpeopleSendError {
+    fn from(err: HttpQuerySerializeError) -> Self {
+        Self::InvalidRequest(err.to_string())
     }
 }
 

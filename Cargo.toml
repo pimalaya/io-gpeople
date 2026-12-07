@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "std"]
-client = ["dep:base64-codec", "dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:secrecy", "dep:url"]
+client = ["dep:base64-codec", "dep:io-free", "dep:io-http", "io-http/client", "io-http/serde", "dep:log", "dep:secrecy", "dep:url"]
 std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net"]
 vcard = ["dep:vcard-rs"]
 

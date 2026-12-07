@@ -10,9 +10,8 @@ use log::{debug, trace};
 use secrecy::SecretString;
 
 use crate::v1::{
-    query::to_field_mask,
     rest::contact_groups::{GpeopleContactGroup, GpeopleGroupField},
-    send::{GpeopleSendError, gpeople_request, gpeople_send, resource_url},
+    send::{GpeopleSendError, gpeople_request, gpeople_send, resource_url, to_field_mask},
 };
 
 /// I/O-free coroutine getting a contact group by full resource name,
@@ -42,7 +41,7 @@ pub async fn gpeople_contact_group_get<V: Yields<HttpSend>>(
             pairs.append_pair("maxMembers", &max_members.to_string());
         }
         if !group_fields.is_empty() {
-            pairs.append_pair("groupFields", &to_field_mask(group_fields));
+            pairs.append_pair("groupFields", &to_field_mask(group_fields)?);
         }
     }
 

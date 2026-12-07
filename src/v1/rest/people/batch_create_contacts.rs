@@ -12,11 +12,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::v1::{
-    query::to_field_mask,
     rest::people::{
         GpeoplePerson, GpeoplePersonField, GpeoplePersonResponse, GpeopleReadSourceType,
     },
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request_json, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request_json, gpeople_send, to_field_mask},
 };
 
 /// People REST contacts batch creation response.
@@ -78,7 +77,7 @@ pub async fn gpeople_contact_batch_create<V: Yields<HttpSend>>(
             .iter()
             .map(|contact_person| Contact { contact_person })
             .collect(),
-        read_mask: to_field_mask(read_mask),
+        read_mask: to_field_mask(read_mask)?,
         sources,
     };
 

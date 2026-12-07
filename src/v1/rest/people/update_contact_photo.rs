@@ -15,9 +15,8 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::v1::{
-    query::to_field_mask,
     rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType},
-    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url},
+    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url, to_field_mask},
 };
 
 /// People REST contact photo update response.
@@ -72,7 +71,7 @@ pub async fn gpeople_contact_photo_update<V: Yields<HttpSend>>(
 
     let body = Request {
         photo_bytes: encode_photo(photo),
-        person_fields: to_field_mask(person_fields),
+        person_fields: to_field_mask(person_fields)?,
         sources,
     };
 

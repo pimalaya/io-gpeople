@@ -9,15 +9,14 @@
 use alloc::string::ToString;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_field_serialize};
 use log::{debug, trace};
 use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
-    query::{to_field_mask, to_field_pairs},
     rest::people::{GpeoplePersonField, GpeopleReadSourceType, GpeopleSearchResponse},
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// I/O-free coroutine searching the contacts by plain-text prefix query
@@ -49,11 +48,11 @@ pub async fn gpeople_contact_search<V: Yields<HttpSend>>(
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("query", query);
-        pairs.append_pair("readMask", &to_field_mask(read_mask));
+        pairs.append_pair("readMask", &to_field_mask(read_mask)?);
         if let Some(page_size) = page_size {
             pairs.append_pair("pageSize", &page_size.to_string());
         }
-        pairs.extend_pairs(to_field_pairs("sources", sources));
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
     }
 
     let request = gpeople_request(http_auth, "GET", url)?;

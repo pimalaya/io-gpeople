@@ -7,19 +7,21 @@
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::query::{http_query_field_serialize, http_query_serialize},
+};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::v1::{
-    query::{to_field_mask, to_field_pairs, to_query_pairs},
     rest::people::{
         GpeopleDirectoryMergeSourceType, GpeopleDirectorySourceType, GpeoplePerson,
         GpeoplePersonField,
     },
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// Optional query parameters for searching directory people
@@ -84,9 +86,9 @@ pub async fn gpeople_directory_search<V: Yields<HttpSend>>(
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("query", query);
-        pairs.append_pair("readMask", &to_field_mask(read_mask));
-        pairs.extend_pairs(to_field_pairs("sources", sources));
-        pairs.extend_pairs(to_query_pairs(params));
+        pairs.append_pair("readMask", &to_field_mask(read_mask)?);
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
+        pairs.extend_pairs(http_query_serialize(params)?);
     }
 
     let request = gpeople_request(http_auth, "GET", url)?;

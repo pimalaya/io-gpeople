@@ -16,9 +16,8 @@ use secrecy::SecretString;
 use url::Url;
 
 use crate::v1::{
-    query::to_field_mask,
     rest::people::{GpeoplePersonField, GpeopleSearchResponse},
-    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// I/O-free coroutine searching the "Other contacts" by plain-text
@@ -46,7 +45,7 @@ pub async fn gpeople_other_contact_search<V: Yields<HttpSend>>(
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("query", query);
-        pairs.append_pair("readMask", &to_field_mask(read_mask));
+        pairs.append_pair("readMask", &to_field_mask(read_mask)?);
         if let Some(page_size) = page_size {
             pairs.append_pair("pageSize", &page_size.to_string());
         }
