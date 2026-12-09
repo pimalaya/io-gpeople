@@ -12,30 +12,28 @@
 //!
 //! # Example
 //!
-//! A raw call, as a passthrough command would send one:
+//! A raw call, for a request no command covers, run through the session
+//! of the commands on the application's catalogue:
 //!
-//! ```rust,no_run
-//! # #[cfg(feature = "std")]
-//! # fn main() {
+//! ```rust,ignore
+//! use io_free::run::Run;
 //! use io_gpeople::v1::{
-//!     client::{GpeopleClient, IO, std::GpeopleClientStd},
+//!     client::GpeopleSession,
 //!     send::{gpeople_api_url, gpeople_request, gpeople_send},
 //! };
 //! use secrecy::SecretString;
 //! use serde_json::Value;
 //!
-//! let http_auth = SecretString::from("Bearer token");
-//! let opts = Default::default();
-//! let mut client = GpeopleClientStd::new(http_auth.clone(), opts);
-//! let mut url = gpeople_api_url(&["people", "me"]).unwrap();
+//! let mut session = GpeopleSession::new(SecretString::from("Bearer token"));
+//! let mut url = gpeople_api_url(&["people", "me"])?;
 //! url.query_pairs_mut().append_pair("personFields", "names");
-//! let request = gpeople_request(&http_auth, "GET", url).unwrap();
-//! let me: Value = client.run(gpeople_send(IO, request)).unwrap();
 //!
-//! println!("{me}");
-//! # }
-//! # #[cfg(not(feature = "std"))]
-//! # fn main() {}
+//! let me = app.run(|io| {
+//!     session.run(io, async move |http, auth| {
+//!         let request = gpeople_request(auth, "GET", url)?;
+//!         gpeople_send::<_, Value>(http, request).await
+//!     })
+//! })?;
 //! ```
 
 use core::fmt;
@@ -49,7 +47,7 @@ use alloc::{
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
     rfc3986::{
         path::{HttpUrlBuildError, http_url_build},
         query::{HttpQuerySerializeError, http_query_field_serialize},
@@ -99,6 +97,19 @@ impl GpeopleSendError {
             Self::Api(err) => Some(err.as_ref()),
             _ => None,
         }
+    }
+
+    /// The HTTP exchange failure: the connection could not be opened
+    /// ([`HttpSendError::Connect`]), failed once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read
+    /// ([`HttpSendError::Send`]).
+    ///
+    /// `None` for every other variant, and for a request refused before
+    /// any byte of it was sent ([`HttpSendError::is_refused`]), which
+    /// fails the same way when sent again: io-http's
+    /// [`http_send_error`] over the source chain.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        http_send_error(self)
     }
 
     /// Return the HTTP status code if this is an [`GpeopleSendError::Api`]

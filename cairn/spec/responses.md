@@ -42,7 +42,7 @@ A 2xx response without a body SHALL be read as `{}`: `GpeopleNoResponse` ignores
 
 ### Requirement: An error message says its own level once
 
-Every error SHALL be written by hand, with its own `Display` and `Error`, and no derive crate. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (the reason of `GpeopleSendError::InvalidRequest`) MAY print it. A transparent variant (`GpeopleSendError::Api`, both variants of `GpeopleClientError`) SHALL show its inner error's message and hand on its inner error's source.
+Every error SHALL be written by hand, with its own `Display` and `Error`, and no derive crate. A `Display` SHALL never print the error it wraps, which `source()` alone returns, so that a chain walked through `source()` says each level once; a variant holding only a cause opaque to the caller (the reason of `GpeopleSendError::InvalidRequest`) MAY print it. A transparent variant (`GpeopleSendError::Api`) SHALL show its inner error's message and hand on its inner error's source.
 
 #### Scenario: A connection that could not open
 

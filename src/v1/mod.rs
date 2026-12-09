@@ -2,7 +2,8 @@
 //!
 //! `rest` mirrors the REST resource tree (`people`, `contactGroups`,
 //! `otherContacts`); `send` holds the shared request primitives, and
-//! `client` the client surfaces.
+//! `client` the commands extending io-free's runners with the session
+//! they are lent.
 
 #[cfg(feature = "client")]
 pub mod client;

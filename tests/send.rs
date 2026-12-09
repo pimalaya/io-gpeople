@@ -6,7 +6,7 @@
 
 mod scripted;
 
-use io_free::net::NetProfile;
+use io_free::net::connect::NetProfile;
 use io_gpeople::v1::send::{
     GpeopleNoResponse, GpeopleSendError, gpeople_api_url, gpeople_request, gpeople_request_with,
     gpeople_send,

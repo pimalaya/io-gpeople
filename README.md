@@ -2,10 +2,10 @@
 
 Google People API client library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole People API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host
-- **Client** (`client` feature for the trait pair, `connect` for the runtime-free client options, `std` feature, enabled by default, for the blocking client): the `GpeopleClient` and `GpeopleClientAsync` trait pair, every method a default over one `run`, and `GpeopleClientStd`, a blocking client keeping one connection per origin
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole People API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host, usable anywhere
+- High-level **commands**: `GpeopleRun` and `GpeopleRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GpeopleSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
 
 ## Table of contents
 
@@ -30,7 +30,7 @@ This library is composed of 2 feature-gated layers:
 - **Incremental sync**: enumerate once, then pull only what changed with a sync token.
 - **vCard** (`vcard` feature): turn a person into a vCard and a vCard back into a person, keeping what People has no field for.
 - **Bearer-token authentication**: requests carry the `Authorization: Bearer` value you provide; minting and refreshing it stays under your control.
-- **Client**: a trait pair exposing one method per People REST method over any transport, with no std (`client` feature), and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature), its options needing no runtime (`connect` feature, implied by `std`). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Commands** (requires `client` feature): `GpeopleRun` and `GpeopleRunAsync`, every People REST method as a command of the application's catalogue, the connections of a session kept alive from command to command. The crate ships no client and picks no TLS provider: the catalogue's net module connects.
 
 > [!TIP]
 > I/O Google People is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gpeople/latest/features).
@@ -54,6 +54,29 @@ The crate targets version 1 of the [Google People API](https://developers.google
 [otherContacts]: https://developers.google.com/people/api/rest/v1/otherContacts
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `GpeopleRun` on it, lending each a `GpeopleSession` that holds the credential and the connections kept from command to command:
+
+```rust,ignore
+use io_gpeople::v1::{
+    client::{GpeopleRun, GpeopleSession},
+    rest::people::GpeoplePersonField,
+};
+use secrecy::SecretString;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+let mut app = App::new(&config);
+let mut session = GpeopleSession::new(SecretString::from("Bearer token"));
+
+let fields = [GpeoplePersonField::Names];
+let page = app.gpeople_connection_list(&mut session, &fields, &Default::default())?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `GpeopleRunAsync`, each a `Send` future. A request no command covers runs `gpeople_send` through `GpeopleSession::run` inside `app.run`.
 
 See documentation at [docs.rs](https://docs.rs/io-gpeople/latest/io_gpeople).
 

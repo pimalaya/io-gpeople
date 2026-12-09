@@ -41,8 +41,8 @@
 //! which moves an entry the run did not create, and the directory
 //! methods, which need the `directory.readonly` scope.
 //!
-//! The crate picks no TLS provider: the suite takes the one its
-//! dev-dependency on pimalaya-stream enables (`rustls-ring`).
+//! The crate picks no TLS provider: the suite runs on io-free-hosts' std
+//! net module, with the provider its dev-dependency enables (`rustls-ring`).
 
 use core::fmt::Debug;
 
@@ -57,10 +57,11 @@ use std::{
 };
 
 use base64_codec::codec::Base64Codec;
+use io_free_hosts::net::view::NetView;
 #[cfg(feature = "vcard")]
 use io_gpeople::v1::rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS;
 use io_gpeople::v1::{
-    client::{GpeopleClient, std::GpeopleClientStd},
+    client::{GpeopleRun, GpeopleSession},
     rest::{
         contact_groups::{GpeopleContactGroup, GpeopleGroupField},
         other_contacts::list::GpeopleOtherContactListParams,
@@ -71,16 +72,21 @@ use io_gpeople::v1::{
     },
 };
 use io_oauth::{
-    client::{Oauth20Client, Oauth20ClientStd},
+    client::{Oauth20Run, Oauth20Session},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::net::NetHost;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+    time: io_free_hosts::time::std;
+}
 
 /// The scopes the test needs: read and write on the contacts, read on
 /// the "Other contacts".
@@ -103,9 +109,20 @@ const NAME_FIELDS: &[GpeoplePersonField] = &[
     GpeoplePersonField::EmailAddresses,
 ];
 
+/// How long a socket operation waits for Google: a server gone silent
+/// fails the request rather than blocking the run.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Serializes the tests, which share one account: People aborts
 /// concurrent writes to the contacts of one user (409).
 static ACCOUNT: Mutex<()> = Mutex::new(());
+
+/// A catalogue over the std net module, and the session its commands
+/// are lent.
+struct Live {
+    app: App<'static>,
+    session: GpeopleSession,
+}
 
 #[test]
 #[ignore = "requires GPEOPLE_ACCESS_TOKEN or a service account key, and --include-ignored"]
@@ -128,18 +145,24 @@ fn people() {
             batch(client, &tag, leftovers);
             other_contacts(client);
 
-            client.contact_delete(&contact).expect("contact delete");
+            client
+                .app
+                .gpeople_contact_delete(&mut client.session, &contact)
+                .expect("contact delete");
             leftovers.contacts.retain(|c| c != &contact);
         },
         |client, leftovers| {
             for name in &leftovers.contacts {
-                if let Err(err) = client.contact_delete(name) {
+                if let Err(err) = client.app.gpeople_contact_delete(&mut client.session, name) {
                     report_leftover("contact", name, &err);
                 }
             }
 
             if let Some(name) = &leftovers.group
-                && let Err(err) = client.contact_group_delete(name, false)
+                && let Err(err) =
+                    client
+                        .app
+                        .gpeople_contact_group_delete(&mut client.session, name, false)
             {
                 report_leftover("contact group", name, &err);
             }
@@ -173,12 +196,24 @@ fn vcard() {
                 .expect("the card projects")
                 .person;
             let created = client
-                .contact_create(&written, GPEOPLE_PERSON_VCARD_FIELDS, &[])
+                .app
+                .gpeople_contact_create(
+                    &mut client.session,
+                    &written,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
                 .expect("contact create");
             leftovers.contacts.push(created.resource_name.clone());
 
             let fetched = client
-                .person_get(&created.resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[])
+                .app
+                .gpeople_person_get(
+                    &mut client.session,
+                    &created.resource_name,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
                 .expect("person get");
             assert_eq!(
                 fetched.stashed_uid().as_deref(),
@@ -221,7 +256,14 @@ fn vcard() {
             update.merge_unprojected(&fetched, &mask);
 
             let updated = client
-                .contact_update(&update, &mask, GPEOPLE_PERSON_VCARD_FIELDS, &[])
+                .app
+                .gpeople_contact_update(
+                    &mut client.session,
+                    &update,
+                    &mask,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
                 .expect("contact update");
 
             let reread = updated.to_vcard();
@@ -236,7 +278,7 @@ fn vcard() {
         },
         |client, leftovers| {
             for name in &leftovers.contacts {
-                if let Err(err) = client.contact_delete(name) {
+                if let Err(err) = client.app.gpeople_contact_delete(&mut client.session, name) {
                     report_leftover("contact", name, &err);
                 }
             }
@@ -245,13 +287,19 @@ fn vcard() {
 }
 
 /// Lists the contacts and the contact groups the account starts with.
-fn baseline(client: &mut GpeopleClientStd) {
+fn baseline(client: &mut Live) {
     client
-        .connection_list(NAME_FIELDS, &GpeopleConnectionListParams::default())
+        .app
+        .gpeople_connection_list(
+            &mut client.session,
+            NAME_FIELDS,
+            &GpeopleConnectionListParams::default(),
+        )
         .expect("connections list");
 
     let groups = client
-        .contact_group_list(&[], &Default::default())
+        .app
+        .gpeople_contact_group_list(&mut client.session, &[], &Default::default())
         .expect("contact groups list");
     assert!(
         groups
@@ -267,9 +315,11 @@ fn baseline(client: &mut GpeopleClientStd) {
 ///
 /// A group may answer 404 for a moment after its creation, hence the
 /// polling of the first read.
-fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) -> String {
+fn contact_group(client: &mut Live, tag: &str, leftovers: &mut Leftovers) -> String {
     let group = client
-        .contact_group_create(
+        .app
+        .gpeople_contact_group_create(
+            &mut client.session,
             &GpeopleContactGroup {
                 name: Some(tag.to_owned()),
                 ..Default::default()
@@ -289,7 +339,10 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
     let fetched = loop {
         attempts += 1;
 
-        match client.contact_group_get(&name, None, &[]) {
+        match client
+            .app
+            .gpeople_contact_group_get(&mut client.session, &name, None, &[])
+        {
             Ok(out) => break out,
             Err(_) if attempts < 10 => thread::sleep(Duration::from_secs(1)),
             Err(err) => panic!("contact group get: {err:?}"),
@@ -302,7 +355,9 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
 
     let renamed_name = format!("{tag}-renamed");
     let renamed = client
-        .contact_group_update(
+        .app
+        .gpeople_contact_group_update(
+            &mut client.session,
             &GpeopleContactGroup {
                 name: Some(renamed_name.clone()),
                 ..fetched
@@ -318,7 +373,8 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
     );
 
     let fetched = client
-        .contact_group_batch_get(slice::from_ref(&name), None, &[])
+        .app
+        .gpeople_contact_group_batch_get(&mut client.session, slice::from_ref(&name), None, &[])
         .expect("contact groups batch get");
     assert!(
         fetched.responses.iter().any(|response| response
@@ -333,10 +389,12 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
 
 /// Creates, reads and renames the test contact, and returns its
 /// resource name.
-fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) -> String {
+fn contact(client: &mut Live, tag: &str, leftovers: &mut Leftovers) -> String {
     let given_name = format!("{tag}-contact");
     let contact = client
-        .contact_create(
+        .app
+        .gpeople_contact_create(
+            &mut client.session,
             &GpeoplePerson {
                 names: vec![GpeopleName {
                     given_name: Some(given_name.clone()),
@@ -361,7 +419,8 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
     );
 
     let fetched = client
-        .person_get(&name, NAME_FIELDS, &[])
+        .app
+        .gpeople_person_get(&mut client.session, &name, NAME_FIELDS, &[])
         .expect("person get");
     assert_eq!(
         fetched.resource_name, name,
@@ -370,7 +429,9 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
 
     let renamed_name = format!("{given_name}-renamed");
     let renamed = client
-        .contact_update(
+        .app
+        .gpeople_contact_update(
+            &mut client.session,
             &GpeoplePerson {
                 names: vec![GpeopleName {
                     given_name: Some(renamed_name.clone()),
@@ -393,11 +454,12 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
 }
 
 /// Adds the test contact to the test group, checks it, then removes it.
-fn membership(client: &mut GpeopleClientStd, group: &str, contact: &str) {
+fn membership(client: &mut Live, group: &str, contact: &str) {
     let contact = [contact.to_owned()];
 
     let modified = client
-        .contact_group_member_modify(group, &contact, &[])
+        .app
+        .gpeople_contact_group_member_modify(&mut client.session, group, &contact, &[])
         .expect("contact group members add");
     assert!(
         modified.not_found_resource_names.is_empty(),
@@ -405,7 +467,8 @@ fn membership(client: &mut GpeopleClientStd, group: &str, contact: &str) {
     );
 
     let membership = client
-        .contact_group_get(group, Some(10), &[])
+        .app
+        .gpeople_contact_group_get(&mut client.session, group, Some(10), &[])
         .expect("contact group get members");
     assert!(
         membership.member_resource_names.contains(&contact[0]),
@@ -413,7 +476,8 @@ fn membership(client: &mut GpeopleClientStd, group: &str, contact: &str) {
     );
 
     client
-        .contact_group_member_modify(group, &[], &contact)
+        .app
+        .gpeople_contact_group_member_modify(&mut client.session, group, &[], &contact)
         .expect("contact group members remove");
 }
 
@@ -421,14 +485,15 @@ fn membership(client: &mut GpeopleClientStd, group: &str, contact: &str) {
 ///
 /// The person the delete answers, and the reads right after, may still
 /// carry the custom photo for a moment, hence the polling.
-fn photo(client: &mut GpeopleClientStd, contact: &str) {
+fn photo(client: &mut Live, contact: &str) {
     let mut photo = Vec::new();
     let clean = Base64Codec::default().decode_vec(PHOTO_BASE64.as_bytes(), &mut photo);
     assert!(clean, "the photo is base64");
     let fields = &[GpeoplePersonField::Photos];
 
     let updated = client
-        .contact_photo_update(contact, &photo, fields, &[])
+        .app
+        .gpeople_contact_photo_update(&mut client.session, contact, &photo, fields, &[])
         .expect("contact photo update");
     let person = updated.person.expect("the update returns the person");
     assert!(
@@ -437,12 +502,16 @@ fn photo(client: &mut GpeopleClientStd, contact: &str) {
     );
 
     let deleted = client
-        .contact_photo_delete(contact, fields, &[])
+        .app
+        .gpeople_contact_photo_delete(&mut client.session, contact, fields, &[])
         .expect("contact photo delete");
     assert!(deleted.person.is_some(), "the delete returns the person");
 
     for _ in 0..10 {
-        let person = client.person_get(contact, fields, &[]).expect("person get");
+        let person = client
+            .app
+            .gpeople_person_get(&mut client.session, contact, fields, &[])
+            .expect("person get");
 
         if person.photos.iter().all(|p| p.default == Some(true)) {
             return;
@@ -459,14 +528,16 @@ fn photo(client: &mut GpeopleClientStd, contact: &str) {
 /// The search runs on a cache that a request has to warm up first, as
 /// the reference advises, and that only catches up with a write after a
 /// few seconds, hence the polling.
-fn search(client: &mut GpeopleClientStd, tag: &str, contact: &str) {
+fn search(client: &mut Live, tag: &str, contact: &str) {
     client
-        .contact_search("", NAME_FIELDS, Some(10), &[])
+        .app
+        .gpeople_contact_search(&mut client.session, "", NAME_FIELDS, Some(10), &[])
         .expect("contacts search warmup");
 
     for _ in 0..10 {
         let found = client
-            .contact_search(tag, NAME_FIELDS, Some(10), &[])
+            .app
+            .gpeople_contact_search(&mut client.session, tag, NAME_FIELDS, Some(10), &[])
             .expect("contacts search");
 
         if found
@@ -485,7 +556,7 @@ fn search(client: &mut GpeopleClientStd, tag: &str, contact: &str) {
 }
 
 /// Creates, reads, renames then deletes two contacts in batch.
-fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
+fn batch(client: &mut Live, tag: &str, leftovers: &mut Leftovers) {
     let names = &[GpeoplePersonField::Names];
 
     let contacts: Vec<GpeoplePerson> = (0..2)
@@ -498,7 +569,8 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
         })
         .collect();
     let created = client
-        .contact_batch_create(&contacts, names, &[])
+        .app
+        .gpeople_contact_batch_create(&mut client.session, &contacts, names, &[])
         .expect("contacts batch create");
     let resource_names: Vec<String> = created
         .created_people
@@ -514,7 +586,8 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
     );
 
     let fetched = client
-        .person_batch_get(&resource_names, names, &[])
+        .app
+        .gpeople_person_batch_get(&mut client.session, &resource_names, names, &[])
         .expect("persons batch get");
     assert_eq!(
         fetched.responses.len(),
@@ -538,7 +611,8 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
         })
         .collect();
     let updated = client
-        .contact_batch_update(&renamed, names, names, &[])
+        .app
+        .gpeople_contact_batch_update(&mut client.session, &renamed, names, names, &[])
         .expect("contacts batch update");
     assert_eq!(
         updated.update_result.len(),
@@ -547,25 +621,33 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
     );
 
     client
-        .contact_batch_delete(&resource_names)
+        .app
+        .gpeople_contact_batch_delete(&mut client.session, &resource_names)
         .expect("contacts batch delete");
     leftovers.contacts.retain(|c| !resource_names.contains(c));
 }
 
 /// Lists and searches the "Other contacts", read-only.
-fn other_contacts(client: &mut GpeopleClientStd) {
+fn other_contacts(client: &mut Live) {
     let fields = &[GpeoplePersonField::EmailAddresses];
 
     client
-        .other_contact_list(fields, &GpeopleOtherContactListParams::default())
+        .app
+        .gpeople_other_contact_list(
+            &mut client.session,
+            fields,
+            &GpeopleOtherContactListParams::default(),
+        )
         .expect("other contacts list");
 
     client
-        .other_contact_search("", fields, Some(10))
+        .app
+        .gpeople_other_contact_search(&mut client.session, "", fields, Some(10))
         .expect("other contacts search warmup");
 
     client
-        .other_contact_search("io-gpeople", fields, Some(10))
+        .app
+        .gpeople_other_contact_search(&mut client.session, "io-gpeople", fields, Some(10))
         .expect("other contacts search");
 }
 
@@ -608,13 +690,23 @@ fn vcard_document(tag: &str, uid: &str, tel: &str, note: bool) -> String {
     lines.join("\r\n")
 }
 
-/// Builds the client out of the environment token; its connections
-/// open as the requests need them.
-fn connect() -> GpeopleClientStd {
+/// Builds the catalogue and the session out of the environment token;
+/// the connections open as the requests need them.
+fn connect() -> Live {
     env_logger::try_init().ok();
 
-    let http_auth = SecretString::from(format!("Bearer {}", token()));
-    GpeopleClientStd::new(http_auth, Default::default())
+    let view = NetView {
+        connect_timeout: Some(TIMEOUT),
+        read_timeout: Some(TIMEOUT),
+        write_timeout: Some(TIMEOUT),
+        ..NetView::default()
+    };
+    let mut app = App::new(Box::leak(Box::new(view)));
+
+    let token = token(&mut app);
+    let session = GpeopleSession::new(SecretString::from(format!("Bearer {token}")));
+
+    Live { app, session }
 }
 
 /// Milliseconds since the Unix epoch, to mint a unique tag per run.
@@ -633,10 +725,10 @@ fn unix_millis() -> u128 {
 /// the moment anything goes wrong, and each failed run leaves contacts
 /// and groups behind for good. `body` records what it creates in
 /// `state`, which `cleanup` then removes.
-fn with_cleanup<S, B, C>(client: &mut GpeopleClientStd, state: &mut S, body: B, cleanup: C)
+fn with_cleanup<S, B, C>(client: &mut Live, state: &mut S, body: B, cleanup: C)
 where
-    B: FnOnce(&mut GpeopleClientStd, &mut S),
-    C: FnOnce(&mut GpeopleClientStd, &mut S),
+    B: FnOnce(&mut Live, &mut S),
+    C: FnOnce(&mut Live, &mut S),
 {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| body(client, state)));
 
@@ -662,7 +754,7 @@ fn report_leftover(what: &str, name: &str, err: &dyn Debug) {
 /// inline in `GPEOPLE_SERVICE_ACCOUNT_KEY` or at the path
 /// `GPEOPLE_SERVICE_ACCOUNT_KEY_FILE`, is traded for a fresh token acting
 /// as `GPEOPLE_SERVICE_ACCOUNT_SUBJECT`.
-fn token() -> String {
+fn token(app: &mut App) -> String {
     if let Ok(token) = env::var("GPEOPLE_ACCESS_TOKEN") {
         return token;
     }
@@ -671,14 +763,14 @@ fn token() -> String {
         .ok()
         .filter(|key| !key.is_empty())
     {
-        return mint_token(&key);
+        return mint_token(app, &key);
     }
 
     if let Ok(path) = env::var("GPEOPLE_SERVICE_ACCOUNT_KEY_FILE") {
         let key = fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("cannot read the service account key at {path}: {err}"));
 
-        return mint_token(&key);
+        return mint_token(app, &key);
     }
 
     panic!(
@@ -709,9 +801,9 @@ fn default_token_uri() -> String {
 /// RFC, and io-oauth models it: the token endpoint reads them from there
 /// rather than from the request body.
 ///
-/// `iat` and `exp` come from the clock here, in the std client; the
+/// `iat` and `exp` come from the clock here, through the session; the
 /// coroutines underneath stay clock-free.
-fn mint_token(key: &str) -> String {
+fn mint_token(app: &mut App, key: &str) -> String {
     let key: ServiceAccountKey =
         serde_json::from_str(key).expect("the service account key is valid JSON");
     let subject = env::var("GPEOPLE_SERVICE_ACCOUNT_SUBJECT")
@@ -722,8 +814,7 @@ fn mint_token(key: &str) -> String {
 
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
-    let mut client =
-        Oauth20ClientStd::new(NetHost::default(), token_uri, key.client_email.as_str());
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -732,7 +823,7 @@ fn mint_token(key: &str) -> String {
         ..Default::default()
     };
 
-    let assertion = client
+    let assertion = session
         .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
@@ -741,8 +832,8 @@ fn mint_token(key: &str) -> String {
         scope: Default::default(),
     };
 
-    let response = client
-        .jwt_bearer_grant_request(params)
+    let response = app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("trade the assertion for an access token");
 
     match response {
