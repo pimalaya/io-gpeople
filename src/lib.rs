@@ -56,7 +56,7 @@
 //!     net: io_free_hosts::net::std;
 //! }
 //!
-//! let mut app = App::new(&net_view);
+//! let mut app = App::new(&config);
 //! let mut session = GpeopleSession::new(SecretString::from("Bearer token"));
 //! let page = app.gpeople_connection_list(&mut session, &fields, &params)?;
 //! ```
