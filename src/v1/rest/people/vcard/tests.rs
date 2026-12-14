@@ -1,16 +1,184 @@
-//! # vCard bridge
-//!
-//! The projection of a person onto a vCard and back, its stash and its
-//! merge onto the server copy, through the public API.
+//! Tests of the vCard bridge: the projection of a person onto a vCard and
+//! back, its stash and its merge onto the server copy.
 
-#![cfg(feature = "vcard")]
-
-use io_gpeople::v1::rest::people::{
-    GpeopleAddress, GpeopleBiography, GpeopleBirthday, GpeopleClientData, GpeopleContentType,
-    GpeopleDate, GpeopleEmailAddress, GpeopleImClient, GpeopleName, GpeopleNickname,
-    GpeopleOccupation, GpeopleOrganization, GpeoplePerson, GpeoplePersonField, GpeoplePhoneNumber,
-    GpeopleRelation, GpeopleUrl, vcard::GPEOPLE_PERSON_STASH_KEY,
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
 };
+
+use crate::v1::rest::people::{
+    GpeopleAddress, GpeopleBiography, GpeopleBirthday, GpeopleClientData,
+    GpeopleContactGroupMembership, GpeopleContentType, GpeopleDate, GpeopleEmailAddress,
+    GpeopleExternalId, GpeopleFieldMetadata, GpeopleImClient, GpeopleMembership,
+    GpeopleMiscKeyword, GpeopleMiscKeywordType, GpeopleName, GpeopleNickname, GpeopleNicknameType,
+    GpeopleOccupation, GpeopleOrganization, GpeoplePerson, GpeoplePersonField, GpeoplePhoneNumber,
+    GpeopleRelation, GpeopleSource, GpeopleSourceType, GpeopleUrl,
+    vcard::{GPEOPLE_PERSON_STASH_KEY, stash_lines},
+};
+
+/// A person holding only the stash `value`, as People hands it back.
+fn stashed(value: String) -> GpeoplePerson {
+    GpeoplePerson {
+        client_data: vec![GpeopleClientData {
+            key: Some(GPEOPLE_PERSON_STASH_KEY.into()),
+            value: Some(value),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_stash_stored_with_its_folds_reads_back_whole() {
+    let long = format!("X-CUSTOM-FIELD:{}", "abcdefghij".repeat(15));
+    let stored = format!(
+        "{}\r\n {}\r\n\t{}\nGENDER:F",
+        &long[..75],
+        &long[75..149],
+        &long[149..],
+    );
+
+    let person = stashed(stored);
+    assert_eq!(stash_lines(&person), [long.as_str(), "GENDER:F"]);
+
+    let restored = person.to_vcard().replace("\r\n ", "");
+    assert!(restored.contains(&format!("\r\n{long}\r\nGENDER:F\r\n")));
+}
+
+#[test]
+fn a_stored_blank_line_ends_the_line_before_it() {
+    let person = stashed("GENDER:F\n\r\n X-FOO:a\n\n\tX-BAR:b".into());
+    assert_eq!(stash_lines(&person), ["GENDER:F", "X-FOO:a", "X-BAR:b"]);
+}
+
+/// A xorshift generator: random cases, the same on every run.
+struct Cases(u64);
+
+impl Cases {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound as u64) as usize
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+
+    /// An unmanaged logical line: any name, parameters and value.
+    fn line(&mut self) -> String {
+        const NAMES: &[&str] = &[
+            "UID",
+            "GENDER",
+            "CATEGORIES",
+            "KEY",
+            "PHOTO",
+            "GEO",
+            "x-lower",
+            "item1.X-ABLABEL",
+        ];
+        const PARAMS: &[&str] = &[
+            "",
+            ";TYPE=a,b",
+            ";VALUE=uri",
+            ";LANGUAGE=fr;PREF=1",
+            ";X-P=\"quoted; with: marks\"",
+            ";X-P=é日",
+        ];
+        const NAME_CHARS: &[char] = &['A', 'z', '0', '9', '-'];
+        const VALUE_CHARS: &[char] = &[
+            'a', 'Z', '0', ' ', '\t', ';', ',', ':', '\\', '"', '=', '-', 'é', 'ß', '日', '本',
+            '😀',
+        ];
+
+        let mut line = match self.below(2) {
+            0 => self.pick(NAMES).to_string(),
+            _ => {
+                let len = 1 + self.below(40);
+                let name = (0..len).map(|_| self.pick(NAME_CHARS));
+                format!("X-{}", name.collect::<String>())
+            }
+        };
+
+        line.push_str(self.pick(PARAMS));
+        line.push(':');
+
+        let len = self.pick(&[0, 1, 8, 60, 75, 150, 400]);
+        let len = self.below(len + 1);
+        line.extend((0..len).map(|_| self.pick(VALUE_CHARS)));
+
+        line
+    }
+
+    /// `line` as it travels: folded at any char, any number of times.
+    fn fold(&mut self, line: &str, eol: &str) -> String {
+        let every = self.pick(&[1, 3, 20, 75, 1000]);
+        let mut folded = String::new();
+
+        for (i, c) in line.chars().enumerate() {
+            if i > 0 && self.below(every) == 0 {
+                folded.push_str(eol);
+                folded.push(self.pick(&[' ', '\t']));
+            }
+            folded.push(c);
+        }
+
+        folded
+    }
+}
+
+#[test]
+fn stash_round_trips_any_property() {
+    let mut cases = Cases(0x9E37_79B9_7F4A_7C15);
+
+    for case in 0..2000 {
+        let eol = cases.pick(&["\r\n", "\n"]);
+        let lines: Vec<String> = (0..1 + cases.below(4)).map(|_| cases.line()).collect();
+        let folded: Vec<String> = lines.iter().map(|line| cases.fold(line, eol)).collect();
+        let vcard = format!(
+            "BEGIN:VCARD{eol}VERSION:4.0{eol}FN:X{eol}{}{eol}END:VCARD{eol}",
+            folded.join(eol),
+        );
+
+        let person = GpeoplePerson::from_vcard(&vcard).unwrap().person;
+        assert_eq!(stash_lines(&person), lines, "case {case}: {vcard:?}");
+
+        let restored = person.to_vcard();
+        let unfolded = restored.replace("\r\n ", "");
+        for line in &lines {
+            let line = format!("\r\n{line}\r\n");
+            assert!(unfolded.contains(&line), "case {case}: {restored:?}");
+        }
+
+        let back = GpeoplePerson::from_vcard(&restored).unwrap().person;
+        assert_eq!(back, person, "case {case}: {restored:?}");
+
+        // NOTE: the shape stored before the stash held logical lines.
+        let stored: Vec<&str> = folded.iter().map(|line| line.trim_end()).collect();
+        let legacy = stashed(stored.join("\n"));
+        let trimmed: Vec<&str> = lines.iter().map(|line| line.trim_end()).collect();
+        assert_eq!(stash_lines(&legacy), trimmed, "case {case}: {stored:?}");
+    }
+}
+
+#[test]
+fn from_vcard_names_the_properties_it_drops() {
+    let blob = "A".repeat(10_000);
+    let vcard = format!(
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:X\r\nPHOTO;MEDIATYPE=image/jpeg:data:{blob}\r\n\
+         item1.key:data:{blob}\r\nX-FOO:bar\r\nEND:VCARD\r\n"
+    );
+
+    let projected = GpeoplePerson::from_vcard(&vcard).unwrap();
+    assert_eq!(projected.dropped, ["PHOTO", "ITEM1.KEY"]);
+    assert_eq!(stash_lines(&projected.person), ["X-FOO:bar"]);
+
+    let small = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:X\r\nX-FOO:bar\r\nEND:VCARD\r\n";
+    assert_eq!(GpeoplePerson::from_vcard(small).unwrap().dropped, [""; 0]);
+}
 
 /// Every field the projection manages, the widest update mask.
 const MANAGED: &[GpeoplePersonField] = &[
@@ -328,10 +496,6 @@ fn an_invalid_year_less_birthday_is_stashed() {
 
 #[test]
 fn minted_props_project_and_consume() {
-    use io_gpeople::v1::rest::people::{
-        GpeopleContactGroupMembership, GpeopleExternalId, GpeopleMembership,
-    };
-
     let mut person = full_person();
     person.memberships = vec![GpeopleMembership {
         contact_group_membership: Some(GpeopleContactGroupMembership {
@@ -433,18 +597,6 @@ fn a_person_google_created_mints_its_uid_from_the_person_id() {
     assert!(person.to_vcard().contains("UID:c123\r\n"));
 }
 
-/// A person holding only the stash `value`, as People hands it back.
-fn stashed(value: String) -> GpeoplePerson {
-    GpeoplePerson {
-        client_data: vec![GpeopleClientData {
-            key: Some(GPEOPLE_PERSON_STASH_KEY.into()),
-            value: Some(value),
-            ..Default::default()
-        }],
-        ..Default::default()
-    }
-}
-
 #[test]
 fn stash_keeps_a_folded_property_whole() {
     let long = format!("X-CUSTOM-FIELD:{}", "abcdefghij".repeat(15));
@@ -523,8 +675,6 @@ fn a_nameless_person_stashes_no_empty_fn() {
 
 /// A person as People holds it, with what a vCard cannot show.
 fn server_person() -> GpeoplePerson {
-    use io_gpeople::v1::rest::people::{GpeopleFieldMetadata, GpeopleNicknameType};
-
     let primary = Some(GpeopleFieldMetadata {
         primary: Some(true),
         ..Default::default()
@@ -959,11 +1109,6 @@ fn a_field_outside_the_mask_is_left_alone() {
 
 #[test]
 fn an_unknown_enum_value_stays_on_its_entry_and_out_of_the_vcard() {
-    use io_gpeople::v1::rest::people::{
-        GpeopleFieldMetadata, GpeopleMiscKeyword, GpeopleMiscKeywordType, GpeopleNicknameType,
-        GpeopleSource, GpeopleSourceType,
-    };
-
     let source = Some(GpeopleFieldMetadata {
         source: Some(GpeopleSource {
             source_type: Some(GpeopleSourceType::Unknown),

@@ -49,22 +49,6 @@ fn request_is_asked_as_built() {
     assert_eq!(params.profile, NetProfile::default());
 }
 
-/// A method rides on the last segment, its colon kept.
-#[test]
-fn a_method_rides_on_the_last_segment() {
-    let url = gpeople_api_url(&["people:batchGet"]).unwrap();
-    assert_eq!(url.path(), "/v1/people:batchGet");
-
-    let url = gpeople_api_url(&["contactGroups", "a/b?c#d"]).unwrap();
-    assert_eq!(url.path(), "/v1/contactGroups/a%2Fb%3Fc%23d");
-
-    let err = gpeople_api_url(&["people", ".."]).unwrap_err();
-    assert!(
-        matches!(err, GpeopleSendError::InvalidRequest(_)),
-        "{err:?}"
-    );
-}
-
 #[test]
 fn empty_success_body_reads_as_an_empty_object() {
     let request = get(&["people", "c1:deleteContact"]);
@@ -128,29 +112,6 @@ fn host_failure_returns_send_error() {
         run.output.unwrap_err(),
         GpeopleSendError::Send(HttpSendError::Send(Http11SendError::Eof))
     ));
-}
-
-/// The token is checked where the request is built, before anything
-/// is asked, and the error never quotes it.
-#[test]
-fn token_holding_a_control_character_is_refused() {
-    for token in [
-        "Bearer fake\r\nX-Injected: 1",
-        "Bearer fake\n",
-        "Bearer \0",
-        "Bearer fake\t",
-        "Bearer fake\u{7f}",
-    ] {
-        let auth = SecretString::from(token);
-        let url = gpeople_api_url(&["people", "me"]).unwrap();
-        let err = gpeople_request(&auth, "GET", url).unwrap_err();
-
-        assert!(
-            matches!(&err, GpeopleSendError::InvalidRequest(_)),
-            "{err:?}"
-        );
-        assert!(!err.to_string().contains("fake"), "{err}");
-    }
 }
 
 /// A method that is not a token is refused by the host's serialiser

@@ -639,3 +639,253 @@ fn gpeople_authorization(http_auth: &SecretString) -> Result<String, GpeopleSend
 
     Ok(authorization)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::{boxed::Box, format, string::ToString, vec, vec::Vec};
+
+    use io_http::{
+        coroutine::HttpSendError,
+        rfc3986::query::{
+            HttpQuerySerializeError, http_query_field_serialize, http_query_serialize,
+        },
+    };
+    use io_net::NetError;
+    use secrecy::SecretString;
+    use serde::Serialize;
+    use serde_json::from_str;
+    use url::Url;
+
+    use crate::v1::{
+        rest::people::GpeoplePersonField,
+        send::{
+            GpeopleApiError, GpeopleSendError, gpeople_api_url, gpeople_request, parse_api_error,
+            to_field_mask,
+        },
+    };
+
+    #[test]
+    fn parses_error_envelope() {
+        let (status, message) =
+            parse_api_error(400, br#"{"error":{"code":401,"message":"bad token"}}"#);
+        assert_eq!(status, 401);
+        assert_eq!(message, "bad token");
+    }
+
+    #[test]
+    fn falls_back_when_message_missing() {
+        let (status, message) = parse_api_error(403, br#"{"error":{"code":403}}"#);
+        assert_eq!(status, 403);
+        assert_eq!(message, "unknown People API error");
+    }
+
+    #[test]
+    fn handles_non_json_error_body() {
+        let (status, message) = parse_api_error(502, b"upstream failure");
+        assert_eq!(status, 502);
+        assert_eq!(message, "upstream failure");
+    }
+
+    /// Google answers some 404s with a whole page: its title is the one part
+    /// worth showing. Without a title, the markup is stripped and collapsed.
+    #[test]
+    fn summarizes_an_html_error_body() {
+        let html = b"<!DOCTYPE html>\n<html lang=en>\n  <title>Error 404 (Not Found)!!1</title>\n  <p>The requested URL was not found on this server.</p>\n</html>";
+        let (status, message) = parse_api_error(404, html);
+        assert_eq!(status, 404);
+        assert_eq!(message, "Error 404 (Not Found)!!1");
+
+        let (_, message) = parse_api_error(500, b"<div>\n  boom  </div>\n<p>twice</p>");
+        assert_eq!(message, "boom twice");
+
+        let (_, message) = parse_api_error(500, b"   \n  ");
+        assert_eq!(message, "unknown People API error");
+    }
+
+    #[test]
+    fn joins_field_masks() {
+        assert_eq!(
+            to_field_mask(&[
+                GpeoplePersonField::Names,
+                GpeoplePersonField::EmailAddresses
+            ])
+            .unwrap(),
+            "names,emailAddresses"
+        );
+        assert_eq!(to_field_mask::<GpeoplePersonField>(&[]).unwrap(), "");
+    }
+
+    #[test]
+    fn rate_limits_are_told_by_their_codes() {
+        let minute = GpeopleApiError::parse(
+            403,
+            br#"{"error":{"code":403,"message":"Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user'","errors":[{"reason":"rateLimitExceeded"}],"status":"PERMISSION_DENIED","details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}"#,
+        );
+        assert!(minute.is_rate_limited());
+        assert!(minute.is_retryable());
+        assert_eq!(minute.reasons, ["rateLimitExceeded"]);
+
+        let exhausted = GpeopleApiError::parse(
+            429,
+            br#"{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}"#,
+        );
+        assert!(exhausted.is_rate_limited());
+
+        let daily = GpeopleApiError::parse(
+            403,
+            br#"{"error":{"code":403,"message":"daily","errors":[{"reason":"dailyLimitExceeded"}]}}"#,
+        );
+        assert!(!daily.is_rate_limited());
+        assert!(!daily.is_retryable());
+
+        let gone = GpeopleApiError::parse(404, b"<title>Not Found</title>");
+        assert!(gone.is_not_found());
+        assert_eq!(gone.message, "Not Found");
+    }
+
+    /// No parameter of the crate holds a value the serializer refuses, so
+    /// the refusal is provoked on the lines every call taking parameters
+    /// builds its URL with: a struct of them, a single one, a field mask.
+    #[test]
+    fn refuses_a_parameter_the_query_cannot_carry() {
+        #[derive(Serialize)]
+        struct Params {
+            pair: (u32, u32),
+        }
+
+        fn list_url(params: &Params) -> Result<Url, GpeopleSendError> {
+            let mut url = gpeople_api_url(&["contactGroups"])?;
+            url.query_pairs_mut()
+                .extend_pairs(http_query_serialize(params)?);
+            Ok(url)
+        }
+
+        fn field_url(sources: &[(u32, u32)]) -> Result<Url, GpeopleSendError> {
+            let mut url = gpeople_api_url(&["people", "c1"])?;
+            url.query_pairs_mut()
+                .extend_pairs(http_query_field_serialize("sources", sources)?);
+            Ok(url)
+        }
+
+        fn mask_url(person_fields: &[(u32, u32)]) -> Result<Url, GpeopleSendError> {
+            let mut url = gpeople_api_url(&["people", "c1"])?;
+            url.query_pairs_mut()
+                .append_pair("personFields", &to_field_mask(person_fields)?);
+            Ok(url)
+        }
+
+        let cause = HttpQuerySerializeError::UnsupportedShape;
+        let refused = [
+            list_url(&Params { pair: (1, 2) }),
+            field_url(&[(1, 2)]),
+            mask_url(&[(1, 2)]),
+        ];
+
+        for ret in refused {
+            let err = ret.unwrap_err();
+
+            assert!(
+                matches!(&err, GpeopleSendError::InvalidRequest(_)),
+                "got: {err:?}"
+            );
+            assert_eq!(err.to_string(), format!("Invalid People request: {cause}"));
+            assert!(err.source().is_none());
+        }
+    }
+
+    /// The answer People gives a sync token older than seven days, the older
+    /// answer (a bare 410), and another 400 that is no expired token,
+    /// whatever its text.
+    #[test]
+    fn an_expired_sync_token_is_told_by_its_code() {
+        let body = br#"{"error":{"code":400,"message":"Sync token is expired. Clear local cache and retry call without the sync token.","status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}"#;
+        let err = GpeopleSendError::Api(Box::new(GpeopleApiError::parse(400, body)));
+
+        assert!(err.is_sync_token_expired());
+        let api = err.api().unwrap();
+        assert_eq!(api.status, 400);
+        assert_eq!(api.google_status.as_deref(), Some("FAILED_PRECONDITION"));
+        assert_eq!(api.detail_reasons, ["EXPIRED_SYNC_TOKEN"]);
+        assert!(!err.is_retryable());
+
+        let gone = GpeopleApiError::parse(410, br#"{"error":{"code":410,"message":"Gone"}}"#);
+        assert!(gone.is_sync_token_expired());
+
+        let other = GpeopleApiError::parse(
+            400,
+            br#"{"error":{"code":400,"message":"Sync token is expired","status":"INVALID_ARGUMENT"}}"#,
+        );
+        assert!(!other.is_sync_token_expired());
+    }
+
+    /// A method rides on the last segment, its colon kept.
+    #[test]
+    fn a_method_rides_on_the_last_segment() {
+        let url = gpeople_api_url(&["people:batchGet"]).unwrap();
+        assert_eq!(url.path(), "/v1/people:batchGet");
+
+        let url = gpeople_api_url(&["contactGroups", "a/b?c#d"]).unwrap();
+        assert_eq!(url.path(), "/v1/contactGroups/a%2Fb%3Fc%23d");
+
+        let err = gpeople_api_url(&["people", ".."]).unwrap_err();
+        assert!(
+            matches!(err, GpeopleSendError::InvalidRequest(_)),
+            "{err:?}"
+        );
+    }
+
+    /// The token is checked where the request is built, before anything
+    /// is asked, and the error never quotes it.
+    #[test]
+    fn token_holding_a_control_character_is_refused() {
+        for token in [
+            "Bearer fake\r\nX-Injected: 1",
+            "Bearer fake\n",
+            "Bearer \0",
+            "Bearer fake\t",
+            "Bearer fake\u{7f}",
+        ] {
+            let auth = SecretString::from(token);
+            let url = gpeople_api_url(&["people", "me"]).unwrap();
+            let err = gpeople_request(&auth, "GET", url).unwrap_err();
+
+            assert!(
+                matches!(&err, GpeopleSendError::InvalidRequest(_)),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains("fake"), "{err}");
+        }
+    }
+
+    /// Each message of an error's chain says its own level only: none
+    /// repeats the message of a source below it, which a caller prints
+    /// by walking `source()`.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let json = || from_str::<u8>("x").unwrap_err();
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let url = || Url::parse("no scheme").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(GpeopleSendError::Send(lost())),
+            Box::new(GpeopleSendError::SerializeRequest(json())),
+            Box::new(GpeopleSendError::ParseResponse(json())),
+            Box::new(GpeopleSendError::ParseUrl(url())),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
+    }
+}

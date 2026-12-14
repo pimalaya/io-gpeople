@@ -49,10 +49,11 @@
 //! credential and the network profile), kept from command to command:
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_gpeople::v1::client::{GpeopleRun, GpeopleSession};
 //! use secrecy::SecretString;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //! }
 //!

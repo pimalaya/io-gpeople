@@ -1,12 +1,10 @@
 //! # Coroutines
 //!
-//! Offline coverage of the coroutines: each one runs inside io-http's
-//! real layer over a canned response, so that the assertions hold on the
-//! exact bytes a host writes.
+//! Offline coverage of the coroutines: each one driven by hand, its request
+//! answered in process with a canned response, the assertions holding on the
+//! bytes io-http's serialiser writes for it.
 
 mod scripted;
-
-use core::error::Error;
 
 use io_gpeople::v1::{
     rest::{
@@ -24,9 +22,7 @@ use io_gpeople::v1::{
             list::{GpeopleOtherContactListParams, gpeople_other_contact_list},
         },
         people::{
-            GpeopleAgeRange, GpeopleContentType, GpeopleMiscKeywordType, GpeopleName,
-            GpeopleNicknameType, GpeopleObjectType, GpeoplePerson, GpeoplePersonField,
-            GpeopleReadSourceType, GpeopleSourceType,
+            GpeopleName, GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType,
             connections::list::{GpeopleConnectionListParams, gpeople_connection_list},
             create_contact::gpeople_contact_create,
             delete_contact::gpeople_contact_delete,
@@ -37,14 +33,9 @@ use io_gpeople::v1::{
             update_contact_photo::gpeople_contact_photo_update,
         },
     },
-    send::{GpeopleApiError, GpeopleSendError, gpeople_api_url, parse_api_error, to_field_mask},
+    send::{GpeopleApiError, GpeopleSendError},
 };
-use io_http::rfc3986::query::{
-    HttpQuerySerializeError, http_query_field_serialize, http_query_serialize,
-};
-use secrecy::SecretString;
-use serde::Serialize;
-use url::Url;
+use serde_json::from_str;
 
 use crate::scripted::*;
 
@@ -572,73 +563,6 @@ fn rejects_a_resource_id_holding_a_tab_or_a_line_break() {
     assert!(is_invalid(output));
 }
 
-/// The token is refused where the request is built: the coroutine asks
-/// nothing, so no byte of it reaches a host, and the error names the
-/// header, never its value.
-#[test]
-fn a_token_holding_a_line_break_never_reaches_the_wire() {
-    let auth = SecretString::from("Bearer fake-token\r\nX-Injected: 1");
-    let output = refused(gpeople_contact_delete(IO, &auth, "people/c1"));
-
-    let Some(Err(GpeopleSendError::InvalidRequest(reason))) = output else {
-        panic!("expected an invalid request, got {output:?}");
-    };
-
-    assert!(reason.contains("Authorization"), "{reason}");
-    assert!(!reason.contains("fake-token"), "{reason}");
-}
-
-#[test]
-fn an_unknown_enum_value_does_not_fail_the_page() {
-    let body = format!(r#"{{"connections":[{FUTURE_PERSON}],"totalItems":1}}"#);
-    let response = json_response("200 OK", &body);
-    let fields = [GpeoplePersonField::Names];
-    let params = GpeopleConnectionListParams::default();
-    let (_, ret) = exchange(
-        gpeople_connection_list(IO, &auth(), &fields, &params),
-        &response,
-    );
-
-    let page = ret.unwrap();
-    let person = &page.connections[0];
-    assert_eq!(person.names[0].display_name.as_deref(), Some("Jane Doe"));
-    assert_eq!(person.nicknames[0].value.as_deref(), Some("Janie"));
-    assert_eq!(person.biographies[0].value.as_deref(), Some("a note"));
-    assert_eq!(person.misc_keywords[0].value.as_deref(), Some("vip"));
-
-    let metadata = person.metadata.as_ref().unwrap();
-    assert_eq!(metadata.object_type, Some(GpeopleObjectType::Unknown));
-    assert_eq!(
-        metadata.sources[0].source_type,
-        Some(GpeopleSourceType::Unknown)
-    );
-
-    let source = person.names[0].metadata.as_ref().unwrap().source.as_ref();
-    let source = source.unwrap();
-    assert_eq!(source.source_type, Some(GpeopleSourceType::Unknown));
-    assert_eq!(
-        source.profile_metadata.as_ref().unwrap().object_type,
-        Some(GpeopleObjectType::Unknown)
-    );
-
-    assert_eq!(
-        person.nicknames[0].nickname_type,
-        Some(GpeopleNicknameType::Unknown)
-    );
-    assert_eq!(
-        person.biographies[0].content_type,
-        Some(GpeopleContentType::Unknown)
-    );
-    assert_eq!(
-        person.misc_keywords[0].keyword_type,
-        Some(GpeopleMiscKeywordType::Unknown)
-    );
-    assert_eq!(
-        person.age_ranges[0].age_range,
-        Some(GpeopleAgeRange::Unknown)
-    );
-}
-
 #[test]
 fn an_unknown_group_type_does_not_fail_the_listing() {
     let response = json_response(
@@ -664,53 +588,8 @@ fn an_unknown_group_type_does_not_fail_the_listing() {
 }
 
 #[test]
-fn a_negative_total_reads_as_unknown() {
-    let response = json_response(
-        "200 OK",
-        r#"{"contactGroups":[{"resourceName":"contactGroups/abc","name":"Friends"}],"nextSyncToken":"sync-2","totalItems":-1}"#,
-    );
-    let params = GpeopleContactGroupListParams {
-        sync_token: Some("sync-1"),
-        ..Default::default()
-    };
-    let (_, ret) = exchange(
-        gpeople_contact_group_list(IO, &auth(), &[], &params),
-        &response,
-    );
-    let page = ret.unwrap();
-    assert_eq!(page.contact_groups.len(), 1);
-    assert_eq!(page.next_sync_token.as_deref(), Some("sync-2"));
-    assert_eq!(page.total_items, None);
-
-    let fields = [GpeoplePersonField::Names];
-    let response = json_response(
-        "200 OK",
-        r#"{"connections":[{"resourceName":"people/c1"}],"nextSyncToken":"sync-2","totalItems":-1}"#,
-    );
-    let params = GpeopleConnectionListParams {
-        sync_token: Some("sync-1"),
-        ..Default::default()
-    };
-    let (_, ret) = exchange(
-        gpeople_connection_list(IO, &auth(), &fields, &params),
-        &response,
-    );
-    let page = ret.unwrap();
-    assert_eq!(page.connections.len(), 1);
-    assert_eq!(page.total_items, None);
-
-    let response = json_response("200 OK", r#"{"connections":[],"totalItems":3}"#);
-    let params = GpeopleConnectionListParams::default();
-    let (_, ret) = exchange(
-        gpeople_connection_list(IO, &auth(), &fields, &params),
-        &response,
-    );
-    assert_eq!(ret.unwrap().total_items, Some(3));
-}
-
-#[test]
 fn an_unknown_enum_value_is_never_written_back() {
-    let person: GpeoplePerson = serde_json::from_str(FUTURE_PERSON).unwrap();
+    let person: GpeoplePerson = from_str(FUTURE_PERSON).unwrap();
     let fields = [GpeoplePersonField::Nicknames];
     let (request, _) = exchange(
         gpeople_contact_update(IO, &auth(), &person, &fields, &[], &[]),
@@ -733,21 +612,6 @@ fn an_unknown_enum_value_is_never_written_back() {
 }
 
 #[test]
-fn an_empty_success_body_reads_as_an_empty_object() {
-    let (_, ret) = exchange(
-        gpeople_contact_photo_delete(IO, &auth(), "people/c1", &[], &[]),
-        &empty_response("200 OK"),
-    );
-    assert_eq!(ret.unwrap().person, None);
-
-    let (_, ret) = exchange(
-        gpeople_contact_delete(IO, &auth(), "people/c1"),
-        &empty_response("204 No Content"),
-    );
-    ret.unwrap();
-}
-
-#[test]
 fn surfaces_api_errors() {
     let response = json_response(
         "403 Forbidden",
@@ -767,43 +631,6 @@ fn surfaces_api_errors() {
         }
         err => panic!("unexpected error: {err}"),
     }
-}
-
-/// The answer People gives a sync token older than seven days, the older
-/// answer (a bare 410), and another 400 that is no expired token,
-/// whatever its text.
-#[test]
-fn an_expired_sync_token_is_told_by_its_code() {
-    let response = json_response(
-        "400 Bad Request",
-        r#"{"error":{"code":400,"message":"Sync token is expired. Clear local cache and retry call without the sync token.","status":"FAILED_PRECONDITION","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"EXPIRED_SYNC_TOKEN","domain":"people.googleapis.com"}]}}"#,
-    );
-    let fields = [GpeoplePersonField::Names];
-    let params = GpeopleConnectionListParams {
-        sync_token: Some("old"),
-        ..Default::default()
-    };
-    let (_, ret) = exchange(
-        gpeople_connection_list(IO, &auth(), &fields, &params),
-        &response,
-    );
-    let err = ret.unwrap_err();
-
-    assert!(err.is_sync_token_expired());
-    let api = err.api().unwrap();
-    assert_eq!(api.status, 400);
-    assert_eq!(api.google_status.as_deref(), Some("FAILED_PRECONDITION"));
-    assert_eq!(api.detail_reasons, ["EXPIRED_SYNC_TOKEN"]);
-    assert!(!err.is_retryable());
-
-    let gone = GpeopleApiError::parse(410, br#"{"error":{"code":410,"message":"Gone"}}"#);
-    assert!(gone.is_sync_token_expired());
-
-    let other = GpeopleApiError::parse(
-        400,
-        br#"{"error":{"code":400,"message":"Sync token is expired","status":"INVALID_ARGUMENT"}}"#,
-    );
-    assert!(!other.is_sync_token_expired());
 }
 
 /// A 5xx may follow a write that landed: only a safe method is worth
@@ -846,85 +673,6 @@ fn a_5xx_is_worth_sending_again_only_to_a_safe_method() {
     assert!(!parsed.is_retryable());
 }
 
-#[test]
-fn rate_limits_are_told_by_their_codes() {
-    let minute = GpeopleApiError::parse(
-        403,
-        br#"{"error":{"code":403,"message":"Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user'","errors":[{"reason":"rateLimitExceeded"}],"status":"PERMISSION_DENIED","details":[{"reason":"RATE_LIMIT_EXCEEDED"}]}}"#,
-    );
-    assert!(minute.is_rate_limited());
-    assert!(minute.is_retryable());
-    assert_eq!(minute.reasons, ["rateLimitExceeded"]);
-
-    let exhausted = GpeopleApiError::parse(
-        429,
-        br#"{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}"#,
-    );
-    assert!(exhausted.is_rate_limited());
-
-    let daily = GpeopleApiError::parse(
-        403,
-        br#"{"error":{"code":403,"message":"daily","errors":[{"reason":"dailyLimitExceeded"}]}}"#,
-    );
-    assert!(!daily.is_rate_limited());
-    assert!(!daily.is_retryable());
-
-    let gone = GpeopleApiError::parse(404, b"<title>Not Found</title>");
-    assert!(gone.is_not_found());
-    assert_eq!(gone.message, "Not Found");
-}
-
-#[test]
-fn parses_error_envelope() {
-    let (status, message) =
-        parse_api_error(400, br#"{"error":{"code":401,"message":"bad token"}}"#);
-    assert_eq!(status, 401);
-    assert_eq!(message, "bad token");
-}
-
-#[test]
-fn falls_back_when_message_missing() {
-    let (status, message) = parse_api_error(403, br#"{"error":{"code":403}}"#);
-    assert_eq!(status, 403);
-    assert_eq!(message, "unknown People API error");
-}
-
-#[test]
-fn handles_non_json_error_body() {
-    let (status, message) = parse_api_error(502, b"upstream failure");
-    assert_eq!(status, 502);
-    assert_eq!(message, "upstream failure");
-}
-
-/// Google answers some 404s with a whole page: its title is the one part
-/// worth showing. Without a title, the markup is stripped and collapsed.
-#[test]
-fn summarizes_an_html_error_body() {
-    let html = b"<!DOCTYPE html>\n<html lang=en>\n  <title>Error 404 (Not Found)!!1</title>\n  <p>The requested URL was not found on this server.</p>\n</html>";
-    let (status, message) = parse_api_error(404, html);
-    assert_eq!(status, 404);
-    assert_eq!(message, "Error 404 (Not Found)!!1");
-
-    let (_, message) = parse_api_error(500, b"<div>\n  boom  </div>\n<p>twice</p>");
-    assert_eq!(message, "boom twice");
-
-    let (_, message) = parse_api_error(500, b"   \n  ");
-    assert_eq!(message, "unknown People API error");
-}
-
-#[test]
-fn joins_field_masks() {
-    assert_eq!(
-        to_field_mask(&[
-            GpeoplePersonField::Names,
-            GpeoplePersonField::EmailAddresses
-        ])
-        .unwrap(),
-        "names,emailAddresses"
-    );
-    assert_eq!(to_field_mask::<GpeoplePersonField>(&[]).unwrap(), "");
-}
-
 /// The whole request line of a listing: `None` and the false flag
 /// vanish, the slice gives one repeated key per element, the keys come
 /// from the serde renames. A listing with nothing set keeps its `?`.
@@ -965,121 +713,4 @@ fn writes_the_whole_query_of_a_listing() {
     ret.unwrap();
 
     assert_eq!(request_line(&request), "GET /v1/contactGroups?");
-}
-
-/// The request carries the credential as given, and the host of the
-/// API, which the host's serialiser writes from the URL.
-#[test]
-fn authorizes_every_request() {
-    let fields = [GpeoplePersonField::Names];
-    let (request, ret) = exchange(
-        gpeople_person_get(IO, &auth(), "people/me", &fields, &[]),
-        &json_response("200 OK", "{}"),
-    );
-
-    ret.unwrap();
-
-    assert!(
-        request.contains("Authorization: Bearer fake-token\r\n"),
-        "got: {request}"
-    );
-    assert!(
-        request.contains("Accept: application/json\r\n"),
-        "got: {request}"
-    );
-    assert!(
-        request.contains("host: people.googleapis.com\r\n"),
-        "got: {request}"
-    );
-}
-
-/// A redirect fails the method with the URL it names, the one request
-/// written; the next one is never sent.
-#[test]
-fn refuses_to_follow_a_redirect() {
-    let location = "https://evil.example/v1/people/me";
-    let reply = http_response("302 Found", &[("Location", location)], "");
-    let fields = [GpeoplePersonField::Names];
-    let (output, written) = layered(
-        gpeople_person_get(IO, &auth(), "people/me", &fields, &[]),
-        &[&reply],
-    );
-
-    let written = String::from_utf8_lossy(&written);
-    assert_eq!(written.matches("HTTP/1.1\r\n").count(), 1, "{written}");
-    assert!(
-        matches!(&output, Err(GpeopleSendError::UnexpectedRedirect(url)) if url.as_str() == location),
-        "{output:?}"
-    );
-}
-
-/// A method that is not a token never reaches the wire: the layer's
-/// serialiser refuses it, and the exchange reads the refusal as an
-/// invalid request.
-#[test]
-fn refuses_a_method_that_is_not_a_token() {
-    use io_gpeople::v1::send::{gpeople_api_url, gpeople_request, gpeople_send};
-
-    let url = gpeople_api_url(&["people", "me"]).unwrap();
-    let request = gpeople_request(&auth(), "GE T", url).unwrap();
-    let (output, written) = layered(
-        gpeople_send::<_, serde_json::Value>(IO, request),
-        &[&json_response("200 OK", "{}")],
-    );
-
-    assert!(written.is_empty(), "wrote {written:?}");
-    assert!(
-        matches!(output, Err(GpeopleSendError::InvalidRequest(_))),
-        "{output:?}"
-    );
-}
-
-/// No parameter of the crate holds a value the serializer refuses, so
-/// the refusal is provoked on the lines every call taking parameters
-/// builds its URL with: a struct of them, a single one, a field mask.
-#[test]
-fn refuses_a_parameter_the_query_cannot_carry() {
-    #[derive(Serialize)]
-    struct Params {
-        pair: (u32, u32),
-    }
-
-    fn list_url(params: &Params) -> Result<Url, GpeopleSendError> {
-        let mut url = gpeople_api_url(&["contactGroups"])?;
-        url.query_pairs_mut()
-            .extend_pairs(http_query_serialize(params)?);
-        Ok(url)
-    }
-
-    fn field_url(sources: &[(u32, u32)]) -> Result<Url, GpeopleSendError> {
-        let mut url = gpeople_api_url(&["people", "c1"])?;
-        url.query_pairs_mut()
-            .extend_pairs(http_query_field_serialize("sources", sources)?);
-        Ok(url)
-    }
-
-    fn mask_url(person_fields: &[(u32, u32)]) -> Result<Url, GpeopleSendError> {
-        let mut url = gpeople_api_url(&["people", "c1"])?;
-        url.query_pairs_mut()
-            .append_pair("personFields", &to_field_mask(person_fields)?);
-        Ok(url)
-    }
-
-    let cause = HttpQuerySerializeError::UnsupportedShape;
-    let refused = [
-        list_url(&Params { pair: (1, 2) }),
-        field_url(&[(1, 2)]),
-        mask_url(&[(1, 2)]),
-    ];
-
-    for ret in refused {
-        let err = ret.unwrap_err();
-
-        assert!(
-            matches!(&err, GpeopleSendError::InvalidRequest(_)),
-            "got: {err:?}"
-        );
-        assert_eq!(err.to_string(), format!("Invalid People request: {cause}"));
-        assert!(err.source().is_none());
-    }
 }

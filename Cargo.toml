@@ -46,11 +46,6 @@ name = "send"
 path = "tests/send.rs"
 required-features = ["client"]
 
-[[test]]
-name = "vcard"
-path = "tests/vcard.rs"
-required-features = ["vcard"]
-
 [dev-dependencies]
 env_logger = "0.11"
 io-env-std = { version = "0.1", default-features = false }

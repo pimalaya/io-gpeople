@@ -28,7 +28,7 @@ cargo build --features vcard                         # plus the vCard projection
 
 ## Tests
 
-The default suite is fully offline: every coroutine runs against a scripted host or inside io-http's real layer over a canned HTTP response, so no network access nor OAuth token is required.
+The default suite is fully offline: unit tests in src/, and the coroutines driven by hand in tests/ against canned HTTP responses, so no network access nor OAuth token is required.
 
 ```sh
 cargo test --all-features

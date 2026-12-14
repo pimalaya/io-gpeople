@@ -57,6 +57,7 @@ use std::{
 };
 
 use base64_codec::codec::Base64Codec;
+use io_free::app;
 #[cfg(feature = "vcard")]
 use io_gpeople::v1::rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS;
 use io_gpeople::v1::{
@@ -82,7 +83,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     time: io_time_std;
@@ -146,7 +147,7 @@ fn people() {
         &mut client,
         &mut leftovers,
         |client, leftovers| {
-            baseline(client);
+            let sync_token = baseline(client);
             let group = contact_group(client, &tag, leftovers);
             let contact = contact(client, &tag, leftovers);
             membership(client, &group, &contact);
@@ -160,6 +161,9 @@ fn people() {
                 .gpeople_contact_delete(&mut client.session, &contact)
                 .expect("contact delete");
             leftovers.contacts.retain(|c| c != &contact);
+
+            deleted_contact(client, &contact);
+            sync(client, &sync_token);
         },
         |client, leftovers| {
             for name in &leftovers.contacts {
@@ -296,16 +300,20 @@ fn vcard() {
     );
 }
 
-/// Lists the contacts and the contact groups the account starts with.
-fn baseline(client: &mut Live) {
-    client
+/// Lists the contacts and the contact groups the account starts with, and
+/// returns the sync token of the contacts listing.
+fn baseline(client: &mut Live) -> String {
+    let params = GpeopleConnectionListParams {
+        request_sync_token: true,
+        ..Default::default()
+    };
+    let connections = client
         .app
-        .gpeople_connection_list(
-            &mut client.session,
-            NAME_FIELDS,
-            &GpeopleConnectionListParams::default(),
-        )
+        .gpeople_connection_list(&mut client.session, NAME_FIELDS, &params)
         .expect("connections list");
+    let sync_token = connections
+        .next_sync_token
+        .expect("a listing asking a sync token should give one");
 
     let groups = client
         .app
@@ -318,6 +326,8 @@ fn baseline(client: &mut Live) {
             .any(|group| group.resource_name == "contactGroups/myContacts"),
         "contact groups list should contain the myContacts system group"
     );
+
+    sync_token
 }
 
 /// Creates, reads, renames and batch-reads the test contact group, and
@@ -659,6 +669,38 @@ fn other_contacts(client: &mut Live) {
         .app
         .gpeople_other_contact_search(&mut client.session, "io-gpeople", fields, Some(10))
         .expect("other contacts search");
+}
+
+/// Reads the contact the run deleted: Google answers a 404, which reads
+/// as not found and not worth sending again.
+fn deleted_contact(client: &mut Live, contact: &str) {
+    let err = client
+        .app
+        .gpeople_person_get(&mut client.session, contact, NAME_FIELDS, &[])
+        .expect_err("a deleted contact should not be found");
+
+    assert!(err.is_not_found(), "{err:?}");
+    assert!(!err.is_retryable(), "{err:?}");
+}
+
+/// Lists the contacts again on the sync token of the baseline: the
+/// incremental listing reads, its total unknown or counted, and hands a
+/// new token.
+fn sync(client: &mut Live, sync_token: &str) {
+    let params = GpeopleConnectionListParams {
+        sync_token: Some(sync_token),
+        request_sync_token: true,
+        ..Default::default()
+    };
+    let page = client
+        .app
+        .gpeople_connection_list(&mut client.session, NAME_FIELDS, &params)
+        .expect("incremental connections list");
+
+    assert!(
+        page.next_sync_token.is_some(),
+        "an incremental listing should hand a new sync token"
+    );
 }
 
 /// What the run created and has not deleted yet, for [`with_cleanup`]

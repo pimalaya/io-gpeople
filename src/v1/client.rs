@@ -9,10 +9,11 @@
 //! `app!`, a net module among its modules, and calls the commands on it.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_gpeople::v1::client::{GpeopleRun, GpeopleSession};
 //! use secrecy::SecretString;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //! }
 //!
@@ -29,6 +30,7 @@ use io_free::{
     buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
+    run_traits,
 };
 use io_http::{coroutine::Http, layer::HttpLayer};
 use io_net::{NetIo, connect::NetProfile};
@@ -174,7 +176,7 @@ impl GpeopleSession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The Google People commands, run blocking on a catalogue.
     ///
     /// Each command runs one coroutine through [`GpeopleSession::run`].
@@ -566,5 +568,24 @@ io_free::run_traits! {
             )
             .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use secrecy::SecretString;
+
+    use crate::v1::client::GpeopleSession;
+
+    /// The `Debug` of a session shows no credential.
+    #[test]
+    fn session_debug_hides_its_credential() {
+        let session = GpeopleSession::new(SecretString::from("Bearer fake-token"));
+        let debug = format!("{session:?}");
+
+        assert!(debug.contains("GpeopleSession"), "got: {debug}");
+        assert!(!debug.contains("fake-token"), "got: {debug}");
     }
 }

@@ -13,31 +13,31 @@ Behind the `client` feature, the `GpeopleRun` and `GpeopleRunAsync` commands run
 
 #### Scenario: A command writes the credential
 - GIVEN a session holding `Bearer fake-token`
-- WHEN `gpeople_person_get(&mut session, "people/c1", &[Names], &[])` runs on a catalogue
-- THEN the request written is `GET /v1/people/c1?personFields=names` carrying `Authorization: Bearer fake-token`
+- WHEN `gpeople_person_get` of `people/c1` (`Names`) is driven by hand, its request answered in process
+- THEN the request asked is `GET /v1/people/c1?personFields=names` carrying `Authorization: Bearer fake-token`
 
 #### Scenario: An argument refused
 - GIVEN the resource name `c1`, no `people/` prefix
-- WHEN `gpeople_contact_delete` runs on a catalogue
-- THEN it fails with `InvalidRequest` and the net module opens nothing
+- WHEN `gpeople_contact_delete` is driven by hand
+- THEN it completes at its first resume with `InvalidRequest`, having asked nothing
 
 #### Scenario: A connection lost under a command
-- GIVEN a net module failing every read with `Eof`
-- WHEN `gpeople_person_get` runs
+- GIVEN a host answering the first `HttpSend` with `HttpSendError::Net(Eof)`
+- WHEN `gpeople_contact_delete` is driven by hand
 - THEN it fails with `Send(Net(Eof))` and `http_send_error` gives `Net(Eof)`
 
 ### Requirement: A session is lent from command to command
 `GpeopleSession` SHALL hold, as pub fields, io-http's `HttpLayer` (`layer`), the `Authorization` header value as a `SecretString` (`http_auth`) and a `NetProfile` (`profile`); `GpeopleSession::new(http_auth)` SHALL take the default profile and open nothing. `GpeopleSession::run(io, f)` SHALL run the coroutine over `Http` that `f` builds from an `Io` and the credential, answering each of its requests with the layer over the network requests of `io`, the request's profile set to the session's first. The layer SHALL keep one connection per origin from command to command, reopening one the server closed or a dropped command left out of step, so that the session holds no lost flag of its own, and SHALL offer `http/1.1` through ALPN by default. Its `Debug` SHALL show no credential.
 
 #### Scenario: Commands share one connection
-- GIVEN a session whose layer does not probe, and a server keeping the connection alive
-- WHEN `gpeople_person_get` runs twice on one catalogue
-- THEN the net module opens one connection
+- GIVEN a session, whose io-http layer keeps one connection per origin (io-http tests/layer.rs `reuse_probe_asks_a_zero_timeout`)
+- WHEN two commands run on it
+- THEN the second reuses the connection of the first
 
 #### Scenario: The session's profile
 - GIVEN a session whose profile is `NetProfile(3)`
-- WHEN a command runs
-- THEN its connection is asked with `NetProfile(3)`
+- WHEN `GpeopleSession::run` runs a coroutine, driven by hand over io-net's vocabulary
+- THEN its first request is a `NetConnect` carrying `NetProfile(3)`
 
 ### Requirement: A write is never sent again
 io-http's layer, which a session holds, resends a request of a safe method (GET) once on a new connection when a reused one fails before any byte of the response, io-http's family policy. A write lost that way (PUT, PATCH, POST, DELETE) SHALL fail with the network error that lost it, written once, which `GpeopleSendError::http_send_error` finds: its first attempt may have landed, so the caller reads the resource again before sending it again. Sent again after a landed first attempt, a `people.deleteContact` would fail with 404, and a `contactGroups.update` carrying the etag its first attempt moved as an etag mismatch. The docs of `GpeopleRun`, `gpeople_contact_delete` and `gpeople_contact_group_update` SHALL say so.
