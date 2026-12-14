@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING**: Removed the `v1::query` module (`to_query_pairs`, `to_field_pairs`, `is_false`, `QueryError`): the parameters serialize through io-http's `rfc3986::query` (`http_query_serialize`, `http_query_field_serialize`, `http_query_is_false`, `HttpQuerySerializeError`), which `client` turns on with io-http's `serde` feature. No URL changed.
 - **BREAKING**: Moved `to_field_mask` from `v1::query` to `v1::send` and changed it to return `Result<String, GpeopleSendError>`, failing with `InvalidRequest` on a value the query serializer refuses, where it returned an empty mask.
 - Changed the coroutines taking a field mask, `sources` or a parameter struct to fail with `GpeopleSendError::InvalidRequest` on a value the query serializer refuses, where the request went out with no query or an empty mask. No parameter of the crate holds such a value today.
+- **BREAKING**: Moved onto io-net, io-free holding no request since its split of 2026-12-13: `GpeopleRun` and `GpeopleRunAsync` are implemented for every runner whose vocabulary is `io_net::NetIo` in place of `io_free::net::NetIo`, `GpeopleSession::profile` is an `io_net::connect::NetProfile` in place of `io_free::net::connect::NetProfile`, and the network errors `GpeopleSendError::Send` carries through io-http's `HttpSendError` are `io_net::NetError`. A catalogue names io-net-std's net module (`net: io_net_std;`) in place of io-free-hosts' `net::std`. The `client` feature pulls io-net beside io-free.
 
 ### Added
 

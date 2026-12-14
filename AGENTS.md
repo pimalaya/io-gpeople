@@ -38,7 +38,7 @@ Check the structure yourself against the strict rules (CAIRN.md §8): a discover
 
 - Run every cargo command through the nix devshell: `nix develop --command cargo <...>`.
 - Run `cargo fmt` on the crate after finishing code changes.
-- io-gpeople is an I/O-free library on io-free: the coroutines are `async fn`s bound by io-http's `Yields<HttpSend>` only, and each layer sits behind a feature (`client` for the coroutines and the `GpeopleRun` and `GpeopleRunAsync` commands, plus `vcard` for the vCard projection). The crate ships no client and picks no TLS provider: tests run the commands on `app!` catalogues over a canned net module (tests/scripted/net.rs), the live suite over io-free-hosts' `net::std`. Build both sides of a gate you touch.
+- io-gpeople is an I/O-free library on io-free: the coroutines are `async fn`s bound by io-http's `Yields<HttpSend>` only, and each layer sits behind a feature (`client` for the coroutines and the `GpeopleRun` and `GpeopleRunAsync` commands, plus `vcard` for the vCard projection). The crate ships no client and picks no TLS provider: tests run the commands on `app!` catalogues over a canned net module (tests/scripted/net.rs), the live suite over io-net-std's net module. Build both sides of a gate you touch.
 - Check the bare core too: `cargo build --no-default-features` and `--no-default-features --features client` must stay no_std, with no std leak.
 - The tree follows the API version: everything lives under `v1`, with one module per People REST resource under `v1::rest`.
 - Public items carry the `Gpeople` domain prefix.

@@ -6,7 +6,6 @@
 
 mod scripted;
 
-use io_free::net::connect::NetProfile;
 use io_gpeople::v1::send::{
     GpeopleNoResponse, GpeopleSendError, gpeople_api_url, gpeople_request, gpeople_request_with,
     gpeople_send,
@@ -16,6 +15,7 @@ use io_http::{
     rfc9110::request::HttpRequest,
     rfc9112::send::Http11SendError,
 };
+use io_net::connect::NetProfile;
 use secrecy::SecretString;
 use serde_json::Value;
 
