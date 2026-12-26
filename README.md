@@ -2,11 +2,10 @@
 
 Google People API client library for Rust
 
-This library is composed of 3 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible state machines containing the whole People API logic, usable anywhere
-- Mid-level **light client** (`std` feature): a standard, blocking client wrapping a stream you opened yourself
-- High-level **full client** (a TLS feature, `rustls-ring` by default): the light client plus TCP connections and TLS negotiations handled for you
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole People API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host, usable anywhere
+- High-level **commands**: `GpeopleRun` and `GpeopleRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GpeopleSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one)
 
 ## Table of contents
 
@@ -22,18 +21,17 @@ This library is composed of 3 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines**: no_std state machines with no sockets and no async runtime, resumable from any blocking, async or in-memory test harness (requires `client` feature, enabled by default).
+- **I/O-free coroutines**: plain `async fn`s with no socket, no async runtime and no forced I/O model; a host answers their HTTP requests with io-http's layer or an HTTP stack of its own (requires `client` feature, enabled by default).
 - **Contacts**: create, read, update and delete personal contacts, one at a time or in batches.
 - **Contact groups**: create, read, update and delete groups, and move contacts in and out of them.
 - **Other contacts**: list and search the contacts Google collects automatically, and copy one into your personal contacts.
 - **Directory**: list and search the people shared across a Google Workspace organisation.
 - **Contact photos**: upload and delete a contact's photo.
 - **Incremental sync**: enumerate once, then pull only what changed with a sync token.
-- **Light client**: a standard, blocking client wrapping a stream you opened yourself (requires `std` feature).
-- **Full client** with **TLS** support:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (requires `rustls-ring` feature, enabled by default)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (requires `rustls-aws` feature)
-  - [Native TLS](https://crates.io/crates/native-tls) (requires `native-tls` feature)
+- **vCard** (`vcard` feature): turn a person into a vCard and a vCard back into a person, keeping what People has no field for.
+- **io-pim backend** (requires `pim` feature): `pim::GpeoplePimConfig` serves the contact groups and contacts of an account through the contact capabilities of [io-pim](https://github.com/pimalaya/io-pim), on the `GpeopleSession` its caller lends.
+- **Bearer-token authentication**: requests carry the `Authorization: Bearer` value you provide; minting and refreshing it stays under your control.
+- **Commands** (requires `client` feature): `GpeopleRun` and `GpeopleRunAsync`, every People REST method as a command of the application's catalogue, the connections of a session kept alive from command to command. The crate ships no client and picks no TLS provider: the catalogue's net module connects.
 
 > [!TIP]
 > I/O Google People is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gpeople/latest/features).
@@ -57,6 +55,29 @@ The crate targets version 1 of the [Google People API](https://developers.google
 [otherContacts]: https://developers.google.com/people/api/rest/v1/otherContacts
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `GpeopleRun` on it, lending each a `GpeopleSession` that holds the credential and the connections kept from command to command:
+
+```rust,ignore
+use io_gpeople::v1::{
+    client::{GpeopleRun, GpeopleSession},
+    rest::people::GpeoplePersonField,
+};
+use secrecy::SecretString;
+
+io_free::app! {
+    net: io_net_std;
+    env: io_env_std;
+}
+
+let mut app = App::new(&config);
+let mut session = GpeopleSession::new(SecretString::from("Bearer token"));
+
+let fields = [GpeoplePersonField::Names];
+let page = app.gpeople_connection_list(&mut session, &fields, &Default::default())?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `GpeopleRunAsync`, each a `Send` future. A request no command covers runs `gpeople_send` through `GpeopleSession::run` inside `app.run`.
 
 See documentation at [docs.rs](https://docs.rs/io-gpeople/latest/io_gpeople).
 

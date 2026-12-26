@@ -1,3 +1,5 @@
+//! # Contact groups (`contactGroups`)
+//!
 //! People contact groups (`contactGroups`): list, get, batchGet,
 //! create, update, delete.
 //!

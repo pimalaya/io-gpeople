@@ -1,4 +1,4 @@
-//! Update a People contact group (`contactGroups.update`).
+//! # Update a People contact group (`contactGroups.update`)
 //!
 //! The group must carry its server-assigned resource name and the etag
 //! from the latest read; every field named in the update mask is fully
@@ -8,18 +8,15 @@
 
 use alloc::string::String;
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::{
-        query::to_field_mask,
-        rest::contact_groups::{GpeopleContactGroup, GpeopleGroupField},
-        send::{GpeopleSend, GpeopleSendError, GpeopleSendOutput, resource_url},
-    },
+use crate::v1::{
+    rest::contact_groups::{GpeopleContactGroup, GpeopleGroupField},
+    send::{GpeopleSendError, gpeople_request_json, gpeople_send, resource_url, to_field_mask},
 };
 
 #[derive(Serialize)]
@@ -32,54 +29,50 @@ struct Request<'a> {
     read_group_fields: String,
 }
 
-/// People REST contact group update, replacing the masked fields (only
-/// `name` and `clientData` can be updated).
-pub struct GpeopleContactGroupUpdate {
-    send: GpeopleSend<GpeopleContactGroup>,
-}
+/// I/O-free coroutine updating a contact group, replacing the masked
+/// fields (`contactGroups.update`; only `name` and `clientData` can be
+/// updated).
+///
+/// `update_group_fields` names the fields to replace;
+/// `read_group_fields` controls the response. The group sent is never
+/// logged, its resource name is; the group the server returns is, at
+/// trace level.
+///
+/// A PUT lost with a reused connection fails with the network error that
+/// lost it, written once: io-http's layer never sends a write again, since
+/// its first attempt may have landed. Read the group again before updating
+/// it again: a landed update moved the etag a second one carries, which
+/// fails as an etag mismatch.
+pub async fn gpeople_contact_group_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    group: &GpeopleContactGroup,
+    update_group_fields: &[GpeopleGroupField],
+    read_group_fields: &[GpeopleGroupField],
+) -> Result<GpeopleContactGroup, GpeopleSendError> {
+    debug!("prepare people contact group for update");
+    trace!("resource_name: {:?}", group.resource_name);
+    trace!("update_group_fields: {update_group_fields:?}");
+    trace!("read_group_fields: {read_group_fields:?}");
 
-impl GpeopleContactGroupUpdate {
-    /// Build a contact-group update coroutine. `update_group_fields` names
-    /// the fields to replace; `read_group_fields` controls the response.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        group: &GpeopleContactGroup,
-        update_group_fields: &[GpeopleGroupField],
-        read_group_fields: &[GpeopleGroupField],
-    ) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people contact group for update");
-        trace!("group: {group:?}");
-        trace!("update_group_fields: {update_group_fields:?}");
-        trace!("read_group_fields: {read_group_fields:?}");
-
-        if group.resource_name.trim().is_empty() {
-            let err =
-                GpeopleSendError::InvalidRequest("Group resource name cannot be empty".into());
-            return Err(err);
-        }
-
-        let url = resource_url("contactGroups", &group.resource_name, "")?;
-
-        let request = Request {
-            contact_group: group,
-            update_group_fields: to_field_mask(update_group_fields),
-            read_group_fields: to_field_mask(read_group_fields),
-        };
-
-        let send = GpeopleSend::put_json(auth, url, &request)?;
-
-        Ok(Self { send })
+    if group.resource_name.trim().is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Group resource name cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GpeopleCoroutine for GpeopleContactGroupUpdate {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeopleContactGroup>, GpeopleSendError>;
+    let url = resource_url("contactGroups", &group.resource_name, "")?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people contact group updated");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
-    }
+    let body = Request {
+        contact_group: group,
+        update_group_fields: to_field_mask(update_group_fields)?,
+        read_group_fields: to_field_mask(read_group_fields)?,
+    };
+
+    let request = gpeople_request_json(http_auth, "PUT", url, &body)?;
+    let out = gpeople_send(io, request).await?;
+
+    debug!("people contact group updated");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

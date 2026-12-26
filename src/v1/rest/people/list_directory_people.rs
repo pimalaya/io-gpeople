@@ -1,4 +1,4 @@
-//! List the domain directory people (`people.listDirectoryPeople`).
+//! # List the domain directory people (`people.listDirectoryPeople`)
 //!
 //! Google Workspace only: requires a domain-wide directory.
 //!
@@ -6,22 +6,22 @@
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::query::{http_query_field_serialize, http_query_is_false, http_query_serialize},
+};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::{
-        query::{to_field_mask, to_field_pairs, to_query_pairs},
-        rest::people::{
-            GpeopleDirectoryMergeSourceType, GpeopleDirectorySourceType, GpeoplePerson,
-            GpeoplePersonField,
-        },
-        send::{GPEOPLE_API_BASE, GpeopleSend, GpeopleSendError, GpeopleSendOutput},
+use crate::v1::{
+    rest::people::{
+        GpeopleDirectoryMergeSourceType, GpeopleDirectorySourceType, GpeoplePerson,
+        GpeoplePersonField,
     },
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// Optional query parameters for listing directory people
@@ -36,7 +36,7 @@ pub struct GpeopleDirectoryListParams<'a> {
     /// Page token from a previous response, used to retrieve the next page.
     pub page_token: Option<&'a str>,
     /// When true, a `next_sync_token` is included in the final page response.
-    #[serde(skip_serializing_if = "crate::v1::query::is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub request_sync_token: bool,
     /// Sync token from a previous full listing, for incremental change fetch.
     pub sync_token: Option<&'a str>,
@@ -57,60 +57,47 @@ pub struct GpeopleDirectoryListResponse {
     pub next_sync_token: Option<String>,
 }
 
-/// People REST directory people listing, wrapping a page of persons.
-pub struct GpeopleDirectoryList {
-    send: GpeopleSend<GpeopleDirectoryListResponse>,
-}
+/// I/O-free coroutine listing a page of the domain directory people
+/// (`people.listDirectoryPeople`).
+///
+/// Both `read_mask` and `sources` must be non-empty. `params` carries
+/// optional merge sources, pagination, and sync-token arguments.
+pub async fn gpeople_directory_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    read_mask: &[GpeoplePersonField],
+    sources: &[GpeopleDirectorySourceType],
+    params: &GpeopleDirectoryListParams<'_>,
+) -> Result<GpeopleDirectoryListResponse, GpeopleSendError> {
+    debug!("prepare people directory listing");
+    trace!("read_mask: {read_mask:?}");
+    trace!("sources: {sources:?}");
+    trace!("params: {params:?}");
 
-impl GpeopleDirectoryList {
-    /// Build a new directory people listing coroutine.
-    ///
-    /// Both `read_mask` and `sources` must be non-empty. `params` carries
-    /// optional merge sources, pagination, and sync-token arguments.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        read_mask: &[GpeoplePersonField],
-        sources: &[GpeopleDirectorySourceType],
-        params: &GpeopleDirectoryListParams,
-    ) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people directory listing");
-        trace!("read_mask: {read_mask:?}");
-        trace!("sources: {sources:?}");
-        trace!("params: {params:?}");
-
-        if read_mask.is_empty() {
-            let err = GpeopleSendError::InvalidRequest("Read mask cannot be empty".into());
-            return Err(err);
-        }
-
-        if sources.is_empty() {
-            let err = GpeopleSendError::InvalidRequest("Directory sources cannot be empty".into());
-            return Err(err);
-        }
-
-        let mut url = Url::parse(GPEOPLE_API_BASE)?.join("./people:listDirectoryPeople")?;
-
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("readMask", &to_field_mask(read_mask));
-            pairs.extend_pairs(to_field_pairs("sources", sources));
-            pairs.extend_pairs(to_query_pairs(params));
-        }
-
-        let send = GpeopleSend::get(auth, url);
-
-        Ok(Self { send })
+    if read_mask.is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Read mask cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GpeopleCoroutine for GpeopleDirectoryList {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeopleDirectoryListResponse>, GpeopleSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people directory listed");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
+    if sources.is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Directory sources cannot be empty".into());
+        return Err(err);
     }
+
+    let mut url = Url::parse(GPEOPLE_API_BASE)?.join("./people:listDirectoryPeople")?;
+
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("readMask", &to_field_mask(read_mask)?);
+        pairs.extend_pairs(http_query_field_serialize("sources", sources)?);
+        pairs.extend_pairs(http_query_serialize(params)?);
+    }
+
+    let request = gpeople_request(http_auth, "GET", url)?;
+    let out = gpeople_send(io, request).await?;
+
+    debug!("people directory listed");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

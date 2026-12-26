@@ -1,8 +1,5 @@
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
+//! # People live suite
+//!
 //! End-to-end People API test.
 //!
 //! Exercises the whole CRUD surface (contacts, contact photos, contact
@@ -11,7 +8,8 @@
 //! `io-gpeople-test-<millis>` tag, and [`with_cleanup`] deletes it
 //! however the run ends, leaving the account untouched. With the
 //! `vcard` feature, [`vcard`] also round-trips a contact through the
-//! vCard projection.
+//! vCard projection, and with the `pim` feature, which implies it, [`pim`]
+//! runs the capabilities of the io-pim binding.
 //!
 //! It needs the https://www.googleapis.com/auth/contacts and
 //! https://www.googleapis.com/auth/contacts.other.readonly scopes, and
@@ -21,7 +19,7 @@
 //!
 //! ```sh
 //! GPEOPLE_ACCESS_TOKEN="<token>" \
-//! cargo test --features vcard --test people -- --include-ignored
+//! cargo test --features pim --test people -- --include-ignored
 //! ```
 //!
 //! A Workspace service account with domain-wide delegation instead
@@ -32,7 +30,7 @@
 //! ```sh
 //! GPEOPLE_SERVICE_ACCOUNT_KEY_FILE=key.json \
 //! GPEOPLE_SERVICE_ACCOUNT_SUBJECT=google@pimalaya.org \
-//! cargo test --features vcard --test people -- --include-ignored
+//! cargo test --features pim --test people -- --include-ignored
 //! ```
 //!
 //! CI passes the key itself rather than a path, as
@@ -43,6 +41,9 @@
 //! Left out on purpose: copying an "Other contact" into the contacts,
 //! which moves an entry the run did not create, and the directory
 //! methods, which need the `directory.readonly` scope.
+//!
+//! The crate picks no TLS provider: the suite runs on io-net-std's net
+//! module, with the provider its dev-dependency enables (`rustls-ring`).
 
 use core::fmt::Debug;
 
@@ -51,43 +52,70 @@ use std::{
     env, fs,
     panic::{self, AssertUnwindSafe},
     slice,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64_codec::codec::Base64Codec;
+use io_free::app;
+#[cfg(feature = "pim")]
+use io_gpeople::pim::GpeoplePimConfig;
 #[cfg(feature = "vcard")]
 use io_gpeople::v1::rest::people::vcard::GPEOPLE_PERSON_VCARD_FIELDS;
 use io_gpeople::v1::{
-    client::GpeopleClientStd,
+    client::{GpeopleRun, GpeopleSession},
     rest::{
-        contact_groups::{
-            GpeopleContactGroup, GpeopleGroupField, batch_get::GpeopleContactGroupsBatchGet,
-        },
-        other_contacts::list::GpeopleOtherContactsListParams,
+        contact_groups::{GpeopleContactGroup, GpeopleGroupField},
+        other_contacts::list::GpeopleOtherContactListParams,
         people::{
             GpeopleEmailAddress, GpeopleName, GpeoplePerson, GpeoplePersonField,
-            batch_create_contacts::GpeopleContactsBatchCreate,
-            batch_delete_contacts::GpeopleContactsBatchDelete,
-            batch_update_contacts::GpeopleContactsBatchUpdate,
-            connections::list::GpeopleConnectionsListParams,
-            delete_contact_photo::GpeopleContactPhotoDelete, get_batch_get::GpeoplePersonsBatchGet,
-            update_contact_photo::GpeopleContactPhotoUpdate,
+            connections::list::GpeopleConnectionListParams,
         },
     },
 };
+use io_net_std::view::NetView;
 use io_oauth::{
-    client::Oauth20ClientStd,
+    client::{Oauth20Run, Oauth20Session},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::tls::Tls;
-use secrecy::ExposeSecret;
+#[cfg(feature = "pim")]
+use io_pim::{
+    backends::PimBackends,
+    collection::{
+        PimCollectionCreateParams, PimCollectionDeleteParams, PimCollectionListParams,
+        PimCollectionUpdateParams, PimItemAddParams, PimItemDeleteParams, PimItemGetParams,
+        PimItemListParams, PimItemUpdateParams, PimNote,
+    },
+    endpoint::PimEndpoint,
+    error::{PimError, PimErrorCode},
+    run::PimRun,
+};
+#[cfg(feature = "pim")]
+use pimalaya_config::secret::Secret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+    process: io_process_std;
+    time: io_time_std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
 
 /// The scopes the test needs: read and write on the contacts, read on
 /// the "Other contacts".
@@ -110,9 +138,27 @@ const NAME_FIELDS: &[GpeoplePersonField] = &[
     GpeoplePersonField::EmailAddresses,
 ];
 
+/// How long a socket operation waits for Google: a server gone silent
+/// fails the request rather than blocking the run.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Serializes the tests, which share one account: People aborts
 /// concurrent writes to the contacts of one user (409).
 static ACCOUNT: Mutex<()> = Mutex::new(());
+
+/// A catalogue over the std net module, and the session its commands
+/// are lent.
+struct Live {
+    app: App<'static>,
+    session: GpeopleSession,
+}
+
+/// The same catalogue, and the account of the io-pim binding.
+#[cfg(feature = "pim")]
+struct PimLive {
+    app: App<'static>,
+    backends: PimBackends<PimEndpoint<GpeoplePimConfig>>,
+}
 
 #[test]
 #[ignore = "requires GPEOPLE_ACCESS_TOKEN or a service account key, and --include-ignored"]
@@ -126,7 +172,7 @@ fn people() {
         &mut client,
         &mut leftovers,
         |client, leftovers| {
-            baseline(client);
+            let sync_token = baseline(client);
             let group = contact_group(client, &tag, leftovers);
             let contact = contact(client, &tag, leftovers);
             membership(client, &group, &contact);
@@ -135,18 +181,27 @@ fn people() {
             batch(client, &tag, leftovers);
             other_contacts(client);
 
-            client.contact_delete(&contact).expect("contact delete");
+            client
+                .app
+                .gpeople_contact_delete(&mut client.session, &contact)
+                .expect("contact delete");
             leftovers.contacts.retain(|c| c != &contact);
+
+            deleted_contact(client, &contact);
+            sync(client, &sync_token);
         },
         |client, leftovers| {
             for name in &leftovers.contacts {
-                if let Err(err) = client.contact_delete(name) {
+                if let Err(err) = client.app.gpeople_contact_delete(&mut client.session, name) {
                     report_leftover("contact", name, &err);
                 }
             }
 
             if let Some(name) = &leftovers.group
-                && let Err(err) = client.contact_group_delete(name, false)
+                && let Err(err) =
+                    client
+                        .app
+                        .gpeople_contact_group_delete(&mut client.session, name, false)
             {
                 report_leftover("contact group", name, &err);
             }
@@ -180,15 +235,25 @@ fn vcard() {
                 .expect("the card projects")
                 .person;
             let created = client
-                .contact_create(&written, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                .expect("contact create")
-                .response;
+                .app
+                .gpeople_contact_create(
+                    &mut client.session,
+                    &written,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
+                .expect("contact create");
             leftovers.contacts.push(created.resource_name.clone());
 
             let fetched = client
-                .person_get(&created.resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                .expect("person get")
-                .response;
+                .app
+                .gpeople_person_get(
+                    &mut client.session,
+                    &created.resource_name,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
+                .expect("person get");
             assert_eq!(
                 fetched.stashed_uid().as_deref(),
                 Some(uid.as_str()),
@@ -230,9 +295,15 @@ fn vcard() {
             update.merge_unprojected(&fetched, &mask);
 
             let updated = client
-                .contact_update(&update, &mask, GPEOPLE_PERSON_VCARD_FIELDS, &[])
-                .expect("contact update")
-                .response;
+                .app
+                .gpeople_contact_update(
+                    &mut client.session,
+                    &update,
+                    &mask,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
+                .expect("contact update");
 
             let reread = updated.to_vcard();
             let back = GpeoplePerson::from_vcard(&reread)
@@ -246,7 +317,7 @@ fn vcard() {
         },
         |client, leftovers| {
             for name in &leftovers.contacts {
-                if let Err(err) = client.contact_delete(name) {
+                if let Err(err) = client.app.gpeople_contact_delete(&mut client.session, name) {
                     report_leftover("contact", name, &err);
                 }
             }
@@ -254,16 +325,76 @@ fn vcard() {
     );
 }
 
-/// Lists the contacts and the contact groups the account starts with.
-fn baseline(client: &mut GpeopleClientStd) {
-    client
-        .connections_list(NAME_FIELDS, &GpeopleConnectionsListParams::default())
+/// Every capability of the io-pim binding, run through an endpoint as an
+/// application runs them, in a contact group the run creates and deletes.
+///
+/// Needs the `pim` feature.
+#[cfg(feature = "pim")]
+#[test]
+#[ignore = "requires GPEOPLE_ACCESS_TOKEN or a service account key, and --include-ignored"]
+fn pim() {
+    let _account = ACCOUNT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut client = connect_pim();
+    let tag = format!("io-gpeople-test-{}", unix_millis());
+    let mut leftovers = Leftovers::default();
+
+    with_cleanup(
+        &mut client,
+        &mut leftovers,
+        |client, leftovers| {
+            let book = pim_addressbook(client, &tag, leftovers);
+            pim_cards(client, &book, &tag, leftovers);
+
+            let params = PimCollectionDeleteParams { id: &book };
+            let deleted = client.app.addressbook_delete(&mut client.backends, &params);
+            deleted.expect("addressbook delete");
+            leftovers.group = None;
+            pim_deleted_addressbook(client, &book);
+        },
+        |client, leftovers| {
+            for id in &leftovers.contacts {
+                let params = PimItemDeleteParams {
+                    collection: "myContacts",
+                    id,
+                    if_match: None,
+                };
+                if let Err(err) = client.app.card_delete(&mut client.backends, &params) {
+                    report_leftover("contact", id, &err);
+                }
+            }
+
+            if let Some(id) = &leftovers.group {
+                let params = PimCollectionDeleteParams { id };
+                let deleted = client.app.addressbook_delete(&mut client.backends, &params);
+                if let Err(err) = deleted {
+                    report_leftover("contact group", id, &err);
+                }
+            }
+
+            client.app.close(&mut client.backends).expect("close");
+        },
+    );
+}
+
+/// Lists the contacts and the contact groups the account starts with, and
+/// returns the sync token of the contacts listing.
+fn baseline(client: &mut Live) -> String {
+    let params = GpeopleConnectionListParams {
+        request_sync_token: true,
+        ..Default::default()
+    };
+    let connections = client
+        .app
+        .gpeople_connection_list(&mut client.session, NAME_FIELDS, &params)
         .expect("connections list");
+    let sync_token = connections
+        .next_sync_token
+        .expect("a listing asking a sync token should give one");
 
     let groups = client
-        .contact_groups_list(&[], &Default::default())
-        .expect("contact groups list")
-        .response;
+        .app
+        .gpeople_contact_group_list(&mut client.session, &[], &Default::default())
+        .expect("contact groups list");
     assert!(
         groups
             .contact_groups
@@ -271,21 +402,27 @@ fn baseline(client: &mut GpeopleClientStd) {
             .any(|group| group.resource_name == "contactGroups/myContacts"),
         "contact groups list should contain the myContacts system group"
     );
+
+    sync_token
 }
 
 /// Creates, reads, renames and batch-reads the test contact group, and
 /// returns its resource name.
-fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) -> String {
+///
+/// A group may answer 404 for a moment after its creation, hence the
+/// polling of the first read.
+fn contact_group(client: &mut Live, tag: &str, leftovers: &mut Leftovers) -> String {
     let group = client
-        .contact_group_create(
+        .app
+        .gpeople_contact_group_create(
+            &mut client.session,
             &GpeopleContactGroup {
                 name: Some(tag.to_owned()),
                 ..Default::default()
             },
             &[],
         )
-        .expect("contact group create")
-        .response;
+        .expect("contact group create");
     let name = group.resource_name.clone();
     leftovers.group = Some(name.clone());
     assert_eq!(
@@ -294,13 +431,15 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
         "created group name mismatch"
     );
 
-    // NOTE: a group may answer 404 for a moment after its creation.
     let mut attempts = 0;
     let fetched = loop {
         attempts += 1;
 
-        match client.contact_group_get(&name, None, &[]) {
-            Ok(out) => break out.response,
+        match client
+            .app
+            .gpeople_contact_group_get(&mut client.session, &name, None, &[])
+        {
+            Ok(out) => break out,
             Err(_) if attempts < 10 => thread::sleep(Duration::from_secs(1)),
             Err(err) => panic!("contact group get: {err:?}"),
         }
@@ -312,7 +451,9 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
 
     let renamed_name = format!("{tag}-renamed");
     let renamed = client
-        .contact_group_update(
+        .app
+        .gpeople_contact_group_update(
+            &mut client.session,
             &GpeopleContactGroup {
                 name: Some(renamed_name.clone()),
                 ..fetched
@@ -320,21 +461,17 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
             &[GpeopleGroupField::Name],
             &[],
         )
-        .expect("contact group update")
-        .response;
+        .expect("contact group update");
     assert_eq!(
         renamed.name.as_deref(),
         Some(renamed_name.as_str()),
         "group rename not reflected"
     );
 
-    let coroutine =
-        GpeopleContactGroupsBatchGet::new(&client.auth, slice::from_ref(&name), None, &[])
-            .expect("contact groups batch get coroutine");
     let fetched = client
-        .run(coroutine)
-        .expect("contact groups batch get")
-        .response;
+        .app
+        .gpeople_contact_group_batch_get(&mut client.session, slice::from_ref(&name), None, &[])
+        .expect("contact groups batch get");
     assert!(
         fetched.responses.iter().any(|response| response
             .contact_group
@@ -348,10 +485,12 @@ fn contact_group(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Lefto
 
 /// Creates, reads and renames the test contact, and returns its
 /// resource name.
-fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) -> String {
+fn contact(client: &mut Live, tag: &str, leftovers: &mut Leftovers) -> String {
     let given_name = format!("{tag}-contact");
     let contact = client
-        .contact_create(
+        .app
+        .gpeople_contact_create(
+            &mut client.session,
             &GpeoplePerson {
                 names: vec![GpeopleName {
                     given_name: Some(given_name.clone()),
@@ -366,8 +505,7 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
             NAME_FIELDS,
             &[],
         )
-        .expect("contact create")
-        .response;
+        .expect("contact create");
     let name = contact.resource_name.clone();
     leftovers.contacts.push(name.clone());
     assert_eq!(
@@ -377,9 +515,9 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
     );
 
     let fetched = client
-        .person_get(&name, NAME_FIELDS, &[])
-        .expect("person get")
-        .response;
+        .app
+        .gpeople_person_get(&mut client.session, &name, NAME_FIELDS, &[])
+        .expect("person get");
     assert_eq!(
         fetched.resource_name, name,
         "person get resource name mismatch"
@@ -387,7 +525,9 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
 
     let renamed_name = format!("{given_name}-renamed");
     let renamed = client
-        .contact_update(
+        .app
+        .gpeople_contact_update(
+            &mut client.session,
             &GpeoplePerson {
                 names: vec![GpeopleName {
                     given_name: Some(renamed_name.clone()),
@@ -399,8 +539,7 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
             NAME_FIELDS,
             &[],
         )
-        .expect("contact update")
-        .response;
+        .expect("contact update");
     assert_eq!(
         renamed.names[0].given_name.as_deref(),
         Some(renamed_name.as_str()),
@@ -411,66 +550,64 @@ fn contact(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) 
 }
 
 /// Adds the test contact to the test group, checks it, then removes it.
-fn membership(client: &mut GpeopleClientStd, group: &str, contact: &str) {
+fn membership(client: &mut Live, group: &str, contact: &str) {
     let contact = [contact.to_owned()];
 
     let modified = client
-        .contact_group_members_modify(group, &contact, &[])
-        .expect("contact group members add")
-        .response;
+        .app
+        .gpeople_contact_group_member_modify(&mut client.session, group, &contact, &[])
+        .expect("contact group members add");
     assert!(
         modified.not_found_resource_names.is_empty(),
         "contact should have been found when adding to the group"
     );
 
     let membership = client
-        .contact_group_get(group, Some(10), &[])
-        .expect("contact group get members")
-        .response;
+        .app
+        .gpeople_contact_group_get(&mut client.session, group, Some(10), &[])
+        .expect("contact group get members");
     assert!(
         membership.member_resource_names.contains(&contact[0]),
         "group should carry the test contact after members modify"
     );
 
     client
-        .contact_group_members_modify(group, &[], &contact)
+        .app
+        .gpeople_contact_group_member_modify(&mut client.session, group, &[], &contact)
         .expect("contact group members remove");
 }
 
 /// Uploads a photo for the test contact, then deletes it.
-fn photo(client: &mut GpeopleClientStd, contact: &str) {
+///
+/// The person the delete answers, and the reads right after, may still
+/// carry the custom photo for a moment, hence the polling.
+fn photo(client: &mut Live, contact: &str) {
     let mut photo = Vec::new();
     let clean = Base64Codec::default().decode_vec(PHOTO_BASE64.as_bytes(), &mut photo);
     assert!(clean, "the photo is base64");
     let fields = &[GpeoplePersonField::Photos];
 
-    let coroutine = GpeopleContactPhotoUpdate::new(&client.auth, contact, &photo, fields, &[])
-        .expect("contact photo update coroutine");
     let updated = client
-        .run(coroutine)
-        .expect("contact photo update")
-        .response;
+        .app
+        .gpeople_contact_photo_update(&mut client.session, contact, &photo, fields, &[])
+        .expect("contact photo update");
     let person = updated.person.expect("the update returns the person");
     assert!(
         person.photos.iter().any(|p| p.default != Some(true)),
         "the contact carries a custom photo after the update"
     );
 
-    let coroutine = GpeopleContactPhotoDelete::new(&client.auth, contact, fields, &[])
-        .expect("contact photo delete coroutine");
     let deleted = client
-        .run(coroutine)
-        .expect("contact photo delete")
-        .response;
+        .app
+        .gpeople_contact_photo_delete(&mut client.session, contact, fields, &[])
+        .expect("contact photo delete");
     assert!(deleted.person.is_some(), "the delete returns the person");
 
-    // NOTE: the person the delete answers, and the reads right after,
-    // may still carry the custom photo for a moment.
     for _ in 0..10 {
         let person = client
-            .person_get(contact, fields, &[])
-            .expect("person get")
-            .response;
+            .app
+            .gpeople_person_get(&mut client.session, contact, fields, &[])
+            .expect("person get");
 
         if person.photos.iter().all(|p| p.default == Some(true)) {
             return;
@@ -487,16 +624,17 @@ fn photo(client: &mut GpeopleClientStd, contact: &str) {
 /// The search runs on a cache that a request has to warm up first, as
 /// the reference advises, and that only catches up with a write after a
 /// few seconds, hence the polling.
-fn search(client: &mut GpeopleClientStd, tag: &str, contact: &str) {
+fn search(client: &mut Live, tag: &str, contact: &str) {
     client
-        .contacts_search("", NAME_FIELDS, Some(10), &[])
+        .app
+        .gpeople_contact_search(&mut client.session, "", NAME_FIELDS, Some(10), &[])
         .expect("contacts search warmup");
 
     for _ in 0..10 {
         let found = client
-            .contacts_search(tag, NAME_FIELDS, Some(10), &[])
-            .expect("contacts search")
-            .response;
+            .app
+            .gpeople_contact_search(&mut client.session, tag, NAME_FIELDS, Some(10), &[])
+            .expect("contacts search");
 
         if found
             .results
@@ -514,7 +652,7 @@ fn search(client: &mut GpeopleClientStd, tag: &str, contact: &str) {
 }
 
 /// Creates, reads, renames then deletes two contacts in batch.
-fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
+fn batch(client: &mut Live, tag: &str, leftovers: &mut Leftovers) {
     let names = &[GpeoplePersonField::Names];
 
     let contacts: Vec<GpeoplePerson> = (0..2)
@@ -526,12 +664,10 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
             ..Default::default()
         })
         .collect();
-    let coroutine = GpeopleContactsBatchCreate::new(&client.auth, &contacts, names, &[])
-        .expect("contacts batch create coroutine");
     let created = client
-        .run(coroutine)
-        .expect("contacts batch create")
-        .response;
+        .app
+        .gpeople_contact_batch_create(&mut client.session, &contacts, names, &[])
+        .expect("contacts batch create");
     let resource_names: Vec<String> = created
         .created_people
         .iter()
@@ -545,9 +681,10 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
         "batch create should expose both created resource names"
     );
 
-    let coroutine = GpeoplePersonsBatchGet::new(&client.auth, &resource_names, names, &[])
-        .expect("persons batch get coroutine");
-    let fetched = client.run(coroutine).expect("persons batch get").response;
+    let fetched = client
+        .app
+        .gpeople_person_batch_get(&mut client.session, &resource_names, names, &[])
+        .expect("persons batch get");
     assert_eq!(
         fetched.responses.len(),
         2,
@@ -569,42 +706,259 @@ fn batch(client: &mut GpeopleClientStd, tag: &str, leftovers: &mut Leftovers) {
             ..person
         })
         .collect();
-    let coroutine = GpeopleContactsBatchUpdate::new(&client.auth, &renamed, names, names, &[])
-        .expect("contacts batch update coroutine");
     let updated = client
-        .run(coroutine)
-        .expect("contacts batch update")
-        .response;
+        .app
+        .gpeople_contact_batch_update(&mut client.session, &renamed, names, names, &[])
+        .expect("contacts batch update");
     assert_eq!(
         updated.update_result.len(),
         2,
         "batch update should return both contacts"
     );
 
-    let coroutine = GpeopleContactsBatchDelete::new(&client.auth, &resource_names)
-        .expect("contacts batch delete coroutine");
-    client.run(coroutine).expect("contacts batch delete");
+    client
+        .app
+        .gpeople_contact_batch_delete(&mut client.session, &resource_names)
+        .expect("contacts batch delete");
     leftovers.contacts.retain(|c| !resource_names.contains(c));
 }
 
 /// Lists and searches the "Other contacts", read-only.
-fn other_contacts(client: &mut GpeopleClientStd) {
+fn other_contacts(client: &mut Live) {
     let fields = &[GpeoplePersonField::EmailAddresses];
 
     client
-        .other_contacts_list(fields, &GpeopleOtherContactsListParams::default())
+        .app
+        .gpeople_other_contact_list(
+            &mut client.session,
+            fields,
+            &GpeopleOtherContactListParams::default(),
+        )
         .expect("other contacts list");
 
     client
-        .other_contacts_search("", fields, Some(10))
+        .app
+        .gpeople_other_contact_search(&mut client.session, "", fields, Some(10))
         .expect("other contacts search warmup");
 
     client
-        .other_contacts_search("io-gpeople", fields, Some(10))
+        .app
+        .gpeople_other_contact_search(&mut client.session, "io-gpeople", fields, Some(10))
         .expect("other contacts search");
 }
 
-// --- utils ---------------------------------------------------------------
+/// Reads the contact the run deleted: Google answers a 404, which reads
+/// as not found and not worth sending again.
+fn deleted_contact(client: &mut Live, contact: &str) {
+    let err = client
+        .app
+        .gpeople_person_get(&mut client.session, contact, NAME_FIELDS, &[])
+        .expect_err("a deleted contact should not be found");
+
+    assert!(err.is_not_found(), "{err:?}");
+    assert!(!err.is_retryable(), "{err:?}");
+}
+
+/// Lists the contacts again on the sync token of the baseline: the
+/// incremental listing reads, its total unknown or counted, and hands a
+/// new token.
+fn sync(client: &mut Live, sync_token: &str) {
+    let params = GpeopleConnectionListParams {
+        sync_token: Some(sync_token),
+        request_sync_token: true,
+        ..Default::default()
+    };
+    let page = client
+        .app
+        .gpeople_connection_list(&mut client.session, NAME_FIELDS, &params)
+        .expect("incremental connections list");
+
+    assert!(
+        page.next_sync_token.is_some(),
+        "an incremental listing should hand a new sync token"
+    );
+}
+
+/// Creates the contact group `tag`, refused twice, renames it and returns
+/// its id.
+#[cfg(feature = "pim")]
+fn pim_addressbook(client: &mut PimLive, tag: &str, leftovers: &mut Leftovers) -> String {
+    let PimLive { app, backends } = client;
+    let params = PimCollectionCreateParams {
+        id: None,
+        name: tag,
+        description: None,
+        color: None,
+    };
+    let created = app.addressbook_create(backends, &params);
+    let id = created.expect("addressbook create").id;
+    leftovers.group = Some(id.clone());
+
+    let again = settled(|| match app.addressbook_create(backends, &params) {
+        Ok(created) => {
+            let params = PimCollectionDeleteParams { id: &created.id };
+            app.addressbook_delete(backends, &params)
+                .expect("delete the second group");
+            None
+        }
+        Err(err) => Some(err),
+    });
+    assert_eq!(again.code.name(), "addressbook-duplicate", "{again:?}");
+
+    let name = format!("{tag}-renamed");
+    let params = PimCollectionUpdateParams {
+        id: &id,
+        name: Some(&name),
+        description: None,
+        color: None,
+    };
+    settled(|| found(app.addressbook_update(backends, &params)));
+
+    let books = settled(|| {
+        let listed = app.addressbook_list(backends, &PimCollectionListParams);
+        let books = listed.expect("addressbook list").collections;
+        let renamed = books.iter().any(|book| book.id == id && book.name == name);
+        renamed.then_some(books)
+    });
+    assert_eq!(books[0].id, "myContacts");
+    assert!(books[0].default);
+
+    id
+}
+
+/// Adds a card to the contact group `book`, lists, reads and updates it
+/// there, then deletes it, which deletes it from myContacts too.
+#[cfg(feature = "pim")]
+fn pim_cards(client: &mut PimLive, book: &str, tag: &str, leftovers: &mut Leftovers) {
+    let PimLive { app, backends } = client;
+    let uid = format!("{tag}@pimalaya.org");
+    let long = format!("X-PIMALAYA-LONG:{}\r\nEND:VCARD", "a".repeat(9000));
+    let vcard = vcard_document(tag, &uid, "+33 6 12 34 56 78", true);
+    let vcard = vcard.replace("END:VCARD", &long);
+
+    let params = PimItemAddParams {
+        collection: book,
+        contents: vcard.as_bytes(),
+    };
+    let added = settled(|| {
+        let added = app.card_add(backends, &params);
+        let left = added.as_ref().err();
+        let left = left.and_then(|err| err.text.strip_prefix("Card `")?.split('`').next());
+        leftovers.contacts.extend(left.map(String::from));
+        found(added)
+    });
+    leftovers.contacts.push(added.id.clone());
+    assert_eq!(added.notes, [PimNote::TooLong("X-PIMALAYA-LONG".into())]);
+
+    let params = PimItemListParams {
+        collection: book,
+        skip: 0,
+        take: Some(1),
+    };
+    let listed = settled(|| {
+        let listed = app.card_list(backends, &params).expect("card list");
+        (!listed.items.is_empty()).then_some(listed)
+    });
+    assert_eq!(listed.items[0].id, added.id);
+    assert!(!listed.more && listed.errors.is_empty());
+
+    let get = PimItemGetParams {
+        collection: book,
+        id: &added.id,
+    };
+    let read = settled(|| found(app.card_get(backends, &get))).item;
+    let vcard = String::from_utf8(read.contents.expect("contents")).unwrap();
+    assert!(vcard.contains("X-PIMALAYA-TEST:kept verbatim"), "{vcard}");
+    let stale = read.etag.expect("etag");
+
+    let edited = vcard.replace("written by", "edited by");
+    let mut params = PimItemUpdateParams {
+        collection: book,
+        id: &added.id,
+        contents: edited.as_bytes(),
+        if_match: Some(&stale),
+        read: None,
+    };
+    let updated = app.card_update(backends, &params).expect("card update");
+    assert!(updated.notes.is_empty(), "{:?}", updated.notes);
+
+    params.contents = vcard.as_bytes();
+    let refused = app.card_update(backends, &params);
+    let refused = refused.expect_err("an update naming a stale version");
+    assert_eq!(refused.code.name(), "precondition-failed", "{refused:?}");
+
+    let bare = format!("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:{tag}\r\nEND:VCARD\r\n");
+    params.contents = bare.as_bytes();
+    params.if_match = None;
+    let emptied = app.card_update(backends, &params);
+    let notes = emptied.expect("card update emptying the stash").notes;
+    assert!(
+        notes.contains(&PimNote::Kept("X-PIMALAYA-TEST".into())),
+        "{notes:?}"
+    );
+
+    let params = PimItemDeleteParams {
+        collection: book,
+        id: &added.id,
+        if_match: None,
+    };
+    app.card_delete(backends, &params).expect("card delete");
+    leftovers.contacts.clear();
+
+    let params = PimItemGetParams {
+        collection: "myContacts",
+        id: &added.id,
+    };
+    let gone = settled(|| app.card_get(backends, &params).err());
+    assert_eq!(gone.code.name(), "card-not-found", "{gone:?}");
+}
+
+/// Lists the cards of the contact group `book` the run deleted, not found
+/// once People shows the deletion. The id is one People gave: it refuses
+/// an id it could not have given with a 400, not a 404.
+#[cfg(feature = "pim")]
+fn pim_deleted_addressbook(client: &mut PimLive, book: &str) {
+    let params = PimItemListParams {
+        collection: book,
+        skip: 0,
+        take: None,
+    };
+    let missing = settled(|| client.app.card_list(&mut client.backends, &params).err());
+    assert_eq!(missing.code.name(), "addressbook-not-found", "{missing:?}");
+}
+
+/// What `attempt` gives, tried again each second while it gives none:
+/// People takes a few seconds to show a write to the next reads.
+#[cfg(feature = "pim")]
+fn settled<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..30 {
+        if let Some(output) = attempt() {
+            return output;
+        }
+
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    panic!("People never showed the write");
+}
+
+/// The output of `result`, none when it found no address book or card yet,
+/// a request then having written nothing.
+#[cfg(feature = "pim")]
+fn found<T>(result: Result<T, PimError>) -> Option<T> {
+    match result {
+        Ok(output) => Some(output),
+        Err(err)
+            if matches!(
+                err.code,
+                PimErrorCode::AddressbookNotFound | PimErrorCode::CardNotFound
+            ) =>
+        {
+            None
+        }
+        Err(err) => panic!("{err}: {:?}", err.sources),
+    }
+}
 
 /// What the run created and has not deleted yet, for [`with_cleanup`]
 /// to remove whichever way the run ends.
@@ -645,11 +999,44 @@ fn vcard_document(tag: &str, uid: &str, tel: &str, note: bool) -> String {
     lines.join("\r\n")
 }
 
-/// Opens the TCP and TLS connection out of the environment token.
-fn connect() -> GpeopleClientStd {
+/// Builds the catalogue and the session out of the environment token;
+/// the connections open as the requests need them.
+fn connect() -> Live {
+    let mut app = catalogue();
+    let token = token(&mut app);
+    let session = GpeopleSession::new(SecretString::from(format!("Bearer {token}")));
+
+    Live { app, session }
+}
+
+/// Builds the catalogue and the endpoint of the account, its secret the
+/// environment token.
+#[cfg(feature = "pim")]
+fn connect_pim() -> PimLive {
+    let mut app = catalogue();
+    let secret = Secret::Raw(SecretString::from(token(&mut app)));
+    let account = GpeoplePimConfig {
+        alpn: vec![String::from("http/1.1")],
+        profile: Default::default(),
+    };
+    let mut backends = PimBackends::new();
+    backends.push("gpeople", PimEndpoint::new(account, Some(secret)));
+
+    PimLive { app, backends }
+}
+
+/// The catalogue, each socket operation bounded by [`TIMEOUT`].
+fn catalogue() -> App<'static> {
     env_logger::try_init().ok();
 
-    GpeopleClientStd::connect(token(), Default::default()).expect("connect")
+    let view = NetView {
+        connect_timeout: Some(TIMEOUT),
+        read_timeout: Some(TIMEOUT),
+        write_timeout: Some(TIMEOUT),
+        ..NetView::default()
+    };
+
+    App::new(&Config(Arc::new(view)))
 }
 
 /// Milliseconds since the Unix epoch, to mint a unique tag per run.
@@ -668,10 +1055,10 @@ fn unix_millis() -> u128 {
 /// the moment anything goes wrong, and each failed run leaves contacts
 /// and groups behind for good. `body` records what it creates in
 /// `state`, which `cleanup` then removes.
-fn with_cleanup<S, B, C>(client: &mut GpeopleClientStd, state: &mut S, body: B, cleanup: C)
+fn with_cleanup<L, S, B, C>(client: &mut L, state: &mut S, body: B, cleanup: C)
 where
-    B: FnOnce(&mut GpeopleClientStd, &mut S),
-    C: FnOnce(&mut GpeopleClientStd, &mut S),
+    B: FnOnce(&mut L, &mut S),
+    C: FnOnce(&mut L, &mut S),
 {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| body(client, state)));
 
@@ -697,7 +1084,7 @@ fn report_leftover(what: &str, name: &str, err: &dyn Debug) {
 /// inline in `GPEOPLE_SERVICE_ACCOUNT_KEY` or at the path
 /// `GPEOPLE_SERVICE_ACCOUNT_KEY_FILE`, is traded for a fresh token acting
 /// as `GPEOPLE_SERVICE_ACCOUNT_SUBJECT`.
-fn token() -> String {
+fn token(app: &mut App) -> String {
     if let Ok(token) = env::var("GPEOPLE_ACCESS_TOKEN") {
         return token;
     }
@@ -706,14 +1093,14 @@ fn token() -> String {
         .ok()
         .filter(|key| !key.is_empty())
     {
-        return mint_token(&key);
+        return mint_token(app, &key);
     }
 
     if let Ok(path) = env::var("GPEOPLE_SERVICE_ACCOUNT_KEY_FILE") {
         let key = fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("cannot read the service account key at {path}: {err}"));
 
-        return mint_token(&key);
+        return mint_token(app, &key);
     }
 
     panic!(
@@ -743,7 +1130,10 @@ fn default_token_uri() -> String {
 /// The scopes ride in the claims, which is Google's deviation from the
 /// RFC, and io-oauth models it: the token endpoint reads them from there
 /// rather than from the request body.
-fn mint_token(key: &str) -> String {
+///
+/// `iat` and `exp` come from the clock here, through the session; the
+/// coroutines underneath stay clock-free.
+fn mint_token(app: &mut App, key: &str) -> String {
     let key: ServiceAccountKey =
         serde_json::from_str(key).expect("the service account key is valid JSON");
     let subject = env::var("GPEOPLE_SERVICE_ACCOUNT_SUBJECT")
@@ -754,9 +1144,7 @@ fn mint_token(key: &str) -> String {
 
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
-    let mut client =
-        Oauth20ClientStd::connect(token_uri, &Tls::default(), key.client_email.as_str())
-            .expect("connect to the token endpoint");
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -765,10 +1153,8 @@ fn mint_token(key: &str) -> String {
         ..Default::default()
     };
 
-    // NOTE: iat and exp come from the clock here, in the std client;
-    // the coroutine layer underneath stays clock-free.
-    let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+    let assertion = session
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -776,8 +1162,8 @@ fn mint_token(key: &str) -> String {
         scope: Default::default(),
     };
 
-    let response = client
-        .request_jwt_bearer_grant(params)
+    let response = app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("trade the assertion for an access token");
 
     match response {

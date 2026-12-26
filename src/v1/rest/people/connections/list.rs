@@ -1,3 +1,5 @@
+//! # List the contacts of a user (`people.connections.list`)
+//!
 //! List the authenticated user's contacts
 //! (`people.connections.list`).
 //!
@@ -9,34 +11,32 @@
 
 use alloc::{string::String, vec::Vec};
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::query::{http_query_is_false, http_query_serialize},
+};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{
-    coroutine::*,
-    gpeople_try,
-    v1::{
-        query::{to_field_mask, to_query_pairs},
-        rest::people::{
-            GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType, GpeopleSortOrder,
-        },
-        send::{GPEOPLE_API_BASE, GpeopleSend, GpeopleSendError, GpeopleSendOutput},
-    },
+use crate::v1::{
+    rest::people::{GpeoplePerson, GpeoplePersonField, GpeopleReadSourceType, GpeopleSortOrder},
+    send::{GPEOPLE_API_BASE, GpeopleSendError, gpeople_request, gpeople_send, to_field_mask},
 };
 
 /// Optional query parameters for listing connections
 /// (`people.connections.list`).
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GpeopleConnectionsListParams<'a> {
+pub struct GpeopleConnectionListParams<'a> {
     /// Maximum number of connections to return per page (max 1000).
     pub page_size: Option<u32>,
     /// Page token from a previous response, used to retrieve the next page.
     pub page_token: Option<&'a str>,
     /// When true, a `next_sync_token` is included in the final page response.
-    #[serde(skip_serializing_if = "crate::v1::query::is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub request_sync_token: bool,
     /// Sync token from a previous full listing, for incremental change fetch.
     pub sync_token: Option<&'a str>,
@@ -49,7 +49,7 @@ pub struct GpeopleConnectionsListParams<'a> {
 /// People REST connections listing response (one page of persons).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GpeopleConnectionsListResponse {
+pub struct GpeopleConnectionListResponse {
     /// Contacts returned for this page.
     #[serde(default)]
     pub connections: Vec<GpeoplePerson>,
@@ -68,53 +68,40 @@ pub struct GpeopleConnectionsListResponse {
     pub total_items: Option<u32>,
 }
 
-/// People REST connections listing, wrapping a page of the authenticated
-/// user's contacts (only `people/me` is a valid owner).
-pub struct GpeopleConnectionsList {
-    send: GpeopleSend<GpeopleConnectionsListResponse>,
-}
+/// I/O-free coroutine listing a page of the authenticated user's
+/// contacts (`people.connections.list`; only `people/me` is a valid
+/// owner).
+///
+/// `person_fields` must be non-empty; `params` carries optional
+/// pagination and sync-token arguments.
+pub async fn gpeople_connection_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    person_fields: &[GpeoplePersonField],
+    params: &GpeopleConnectionListParams<'_>,
+) -> Result<GpeopleConnectionListResponse, GpeopleSendError> {
+    debug!("prepare people connections listing");
+    trace!("person_fields: {person_fields:?}");
+    trace!("params: {params:?}");
 
-impl GpeopleConnectionsList {
-    /// Build a new connections listing coroutine.
-    ///
-    /// `person_fields` must be non-empty; `params` carries optional
-    /// pagination and sync-token arguments.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        person_fields: &[GpeoplePersonField],
-        params: &GpeopleConnectionsListParams,
-    ) -> Result<Self, GpeopleSendError> {
-        debug!("prepare people connections listing");
-        trace!("person_fields: {person_fields:?}");
-        trace!("params: {params:?}");
-
-        if person_fields.is_empty() {
-            let err = GpeopleSendError::InvalidRequest("Person fields cannot be empty".into());
-            return Err(err);
-        }
-
-        let mut url = Url::parse(GPEOPLE_API_BASE)?.join("people/me/connections")?;
-
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("personFields", &to_field_mask(person_fields));
-            pairs.extend_pairs(to_query_pairs(params));
-        }
-
-        let send = GpeopleSend::get(auth, url);
-
-        Ok(Self { send })
+    if person_fields.is_empty() {
+        let err = GpeopleSendError::InvalidRequest("Person fields cannot be empty".into());
+        return Err(err);
     }
-}
 
-impl GpeopleCoroutine for GpeopleConnectionsList {
-    type Yield = GpeopleYield;
-    type Return = Result<GpeopleSendOutput<GpeopleConnectionsListResponse>, GpeopleSendError>;
+    let mut url = Url::parse(GPEOPLE_API_BASE)?.join("people/me/connections")?;
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GpeopleCoroutineState<Self::Yield, Self::Return> {
-        let out = gpeople_try!(&mut self.send, arg);
-        debug!("people connections listed");
-        trace!("out: {out:?}");
-        GpeopleCoroutineState::Complete(Ok(out))
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("personFields", &to_field_mask(person_fields)?);
+        pairs.extend_pairs(http_query_serialize(params)?);
     }
+
+    let request = gpeople_request(http_auth, "GET", url)?;
+    let out = gpeople_send(io, request).await?;
+
+    debug!("people connections listed");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

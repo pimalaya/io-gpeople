@@ -1,3 +1,5 @@
+//! # Persons (`people`)
+//!
 //! People persons (`people`): get, getBatchGet, createContact,
 //! updateContact, deleteContact, updateContactPhoto,
 //! deleteContactPhoto, batchCreateContacts, batchUpdateContacts,
@@ -1208,4 +1210,59 @@ pub enum GpeopleDirectorySourceType {
 pub enum GpeopleDirectoryMergeSourceType {
     /// Merge data from the authenticated user's personal contacts.
     DirectoryMergeSourceTypeContact,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::from_str;
+
+    use crate::v1::rest::people::{
+        GpeopleAgeRange, GpeopleContentType, GpeopleMiscKeywordType, GpeopleNicknameType,
+        GpeopleObjectType, GpeoplePerson, GpeopleSourceType,
+    };
+
+    /// A person holding, in every enum a response fills, a value to come.
+    const FUTURE_PERSON: &str = r#"{"resourceName":"people/c1","etag":"tag-1","metadata":{"sources":[{"type":"FUTURE_SOURCE","id":"1"}],"objectType":"FUTURE_OBJECT"},"names":[{"metadata":{"primary":true,"source":{"type":"FUTURE_SOURCE","id":"1","profileMetadata":{"objectType":"FUTURE_OBJECT"}}},"displayName":"Jane Doe"}],"nicknames":[{"value":"Janie","type":"FUTURE_NICKNAME"}],"biographies":[{"value":"a note","contentType":"FUTURE_CONTENT"}],"miscKeywords":[{"value":"vip","type":"FUTURE_KEYWORD"}],"ageRanges":[{"ageRange":"FUTURE_RANGE"}]}"#;
+
+    #[test]
+    fn an_unknown_enum_value_does_not_fail_the_page() {
+        let person: GpeoplePerson = from_str(FUTURE_PERSON).unwrap();
+        let person = &person;
+        assert_eq!(person.names[0].display_name.as_deref(), Some("Jane Doe"));
+        assert_eq!(person.nicknames[0].value.as_deref(), Some("Janie"));
+        assert_eq!(person.biographies[0].value.as_deref(), Some("a note"));
+        assert_eq!(person.misc_keywords[0].value.as_deref(), Some("vip"));
+
+        let metadata = person.metadata.as_ref().unwrap();
+        assert_eq!(metadata.object_type, Some(GpeopleObjectType::Unknown));
+        assert_eq!(
+            metadata.sources[0].source_type,
+            Some(GpeopleSourceType::Unknown)
+        );
+
+        let source = person.names[0].metadata.as_ref().unwrap().source.as_ref();
+        let source = source.unwrap();
+        assert_eq!(source.source_type, Some(GpeopleSourceType::Unknown));
+        assert_eq!(
+            source.profile_metadata.as_ref().unwrap().object_type,
+            Some(GpeopleObjectType::Unknown)
+        );
+
+        assert_eq!(
+            person.nicknames[0].nickname_type,
+            Some(GpeopleNicknameType::Unknown)
+        );
+        assert_eq!(
+            person.biographies[0].content_type,
+            Some(GpeopleContentType::Unknown)
+        );
+        assert_eq!(
+            person.misc_keywords[0].keyword_type,
+            Some(GpeopleMiscKeywordType::Unknown)
+        );
+        assert_eq!(
+            person.age_ranges[0].age_range,
+            Some(GpeopleAgeRange::Unknown)
+        );
+    }
 }

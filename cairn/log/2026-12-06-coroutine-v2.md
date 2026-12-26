@@ -1,0 +1,35 @@
+---
+cairn: log
+change: coroutine-v2
+landed: 2026-12-06
+---
+
+# io-gpeople on io-free
+
+The crate left its own state machines (`GpeopleCoroutine::resume`, `GpeopleYield::WantsRead/WantsWrite`, `gpeople_try!`) over io-http 0.9's `Http11Send` for io-free, per the owner's rulings of 2026-12-05 evening (io-free cairn/changes/family-migration) and born aligned with those of 2026-12-06 (io-free cairn/changes/family-alignment), reading like io-gtasks. The active change the-live-night-findings, its release left, stays as it is.
+
+**The coroutines.** The 24 methods are plain `async fn`s taking `Io<V>`, the `Authorization` header value as a `&SecretString`, then the arguments of master's `new`, bounded by `Yields<HttpSend>` only, named Domain-Target-Verb with a singular target (`gpeople_connection_list`, `gpeople_contact_batch_create`, `gpeople_contact_group_member_modify`, `gpeople_directory_list`), their `Params` and `Response` companions renamed after them. One exchange, `gpeople_send`, sends what `gpeople_request`, `gpeople_request_json` or `gpeople_request_with` built (`gpeople_api_url` for the passthrough) and parses the 2xx body or the People error envelope, master's HTML summary kept. `GpeopleSendOutput` and every `keep_alive` are gone: connections are the host's. Every check runs in master's order, before any request is asked.
+
+**Redirects.** A redirect comes back as a value (`HttpRedirect::from_response`) and fails with `UnexpectedRedirect(url)`, the URL printed redacted through `HttpUrlLog` by the message and a hand-written `Debug`. A 3xx without a usable location fails as `Api(status)`, as it did on master; the one change is a 300, 304, 305 or 306 carrying a location, which master failed with a bare `UnexpectedRedirect`.
+
+**Requests refused before anything is asked.** The `Authorization` value is checked for every control character (CR, LF, NUL, tab and DEL included) where the request is built, the error naming the header without quoting the token; a method, a content type or a header name that would split the request, refused by io-http's serialiser, reads as `InvalidRequest`, no byte written. Master failed the first resume with `GpeopleSendError::Send` carrying `Http11SendError::InvalidRequest`, and refused only CR, LF and NUL in a header value.
+
+**Logs.** Request bodies (a person, persons, a contact group, a photo) are no longer logged; the response is still traced at completion. The URL logs through `HttpUrlLog`, its query values redacted, where master logged the whole URL. The list and search coroutines still trace their params and queries at start, as master did.
+
+**The client.** `GpeopleClient`/`GpeopleClientAsync`, written once by `gpeople_client_methods!` under `client` (no std, no pimalaya-stream), all 24 methods a Target_Verb default over `run` and `http_auth`, plus `raw`, where master's std client had convenience methods for 15 of them; `GpeopleClientError` with `Send`, `Transport` and `http_send_error`. `GpeopleClientStd` and `GpeopleClientStdOptions` under `std` wrap io-http's `HttpClientStd`: one connection per origin, 60 s reads where master's `connect` set 30 s, `http/1.1` offered by default, a redacting `Debug`. Its layer resends an idempotent request once when a reused connection fails before any byte of the response, where master never resent; the client spec and the docs of the std client, the trait pair, `gpeople_contact_delete` and `gpeople_contact_group_update` say what a resent write that had landed reads as.
+
+**Packaging.** The TLS features (`rustls-ring`, `rustls-aws`, `native-tls`, `vendored`) and `anyhow` go: the application enables a provider on pimalaya-stream; `default` is `client` and `std`. io-free, io-http, io-oauth (dev) and pimalaya-stream come by `[patch.crates-io]` git pins on their `coroutine-v2` branches; the unused dev dependencies `rustls`, `rustls-platform-verifier`, `tokio` and `tokio-rustls` go; the live CI job runs with `--features vcard` alone.
+
+**Capabilities moved.** requests: ADDED "Every method is an async fn asking HttpSend", "Names take a singular target", "One method, one exchange", "The trace log redacts the URL", "Request bodies are never logged"; MODIFIED "A resource name stays in its collection", "A resource id is one path segment" (function names, "before any request is asked"), "A request that would split is never written" (refused where the request is built, a new scenario for a method that is not a token). responses: MODIFIED "An empty success body reads as an empty object" and "An unknown listing total reads as none" (function and response names). etags: MODIFIED "No built-in etag retry" (function name). client, a new capability (cairn/spec/client.md): "The client trait pair runs coroutines over Http", "A host never follows a redirect", "The std client keeps one connection per origin". projection did not move.
+
+**Review.** The controller's fresh review of the port ran before landing; tasks.md does not itemise its findings, so none are listed here.
+
+**Verified.** Master's 72 tests snapshotted with `--all-features`, all kept under their names: the 35 vCard unit tests untouched, tests/coroutines.rs asserting written bytes through io-http's real layer, `a_token_holding_a_line_break_never_reaches_the_wire` now matching `InvalidRequest` with nothing asked. Added: the exchange tests of src/v1/send.rs (`a_method_rides_on_the_last_segment`, `redirect_returns_unexpected_redirect`, `redirect_without_location_returns_api_error`, `token_holding_a_control_character_is_refused`, `head_refused_by_the_host_is_an_invalid_request` among them), the trait-pair tests of src/v1/client.rs (`a_refused_argument_asks_nothing` and `std_client_keeps_the_token_out_of_its_debug_output` among them), `authorizes_every_request`, `refuses_to_follow_a_redirect` and `refuses_a_method_that_is_not_a_token` through the real layer, and `std_client_runs_raw_over_loopback` and `std_client_connect_failure_is_a_send_error`, which run `GpeopleClientStd::run` against a loopback server. The live tests of tests/people.rs compile against the trait pair and were not run. `[[test]]` entries declare the feature each suite needs, so `--no-default-features --all-targets` builds.
+
+**Left open.**
+- Owner: whether io-http's layer should resend a PUT or a DELETE at all; a `contact_delete` whose first attempt landed reads 404, a `contact_group_update` may read as an etag mismatch (documented, no code change).
+- Owner: the names `gpeople_contact_batch_create` and its siblings, `gpeople_contact_group_member_modify`, `gpeople_directory_list` and `gpeople_directory_search`, and the `Response` companions renamed after the functions.
+- `GpeopleSendError::ParseResponse` carries serde_json's message, which may quote a field of the contact the server returned (inherited from master).
+- The no_std check of `--no-default-features --features client` was built for the host target only, no bare-metal target.
+- Master's `//` comments in src/v1/rest/people/vcard.rs (27), a file the port did not rewrite.
+- The consumers (neverest, cardamum, carillon, the Android app) move in wave 4.

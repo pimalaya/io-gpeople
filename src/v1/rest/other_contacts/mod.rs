@@ -1,3 +1,5 @@
+//! # Other contacts (`otherContacts`)
+//!
 //! People "Other contacts" (`otherContacts`): list, search,
 //! copyOtherContactToMyContactsGroup.
 //!

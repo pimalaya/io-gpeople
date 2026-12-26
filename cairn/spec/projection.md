@@ -162,3 +162,7 @@ An update carrying a stash replaces the stored one whole, and an update carrying
 
 - **WHEN** the base stash holds `UID` and `X-CUSTOM-FIELD`, and the person carries no stash
 - **THEN** `unremovable_properties` names `UID` and `X-CUSTOM-FIELD`
+
+### Requirement: The parser's own error names no type in the API
+
+`GpeoplePersonVcardError::Parse` SHALL hold the error of vcard-rs as `Box<dyn Error + Send + Sync>`, its message still printed, so that a breaking release of the parser is not one of this crate.
