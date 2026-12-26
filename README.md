@@ -4,8 +4,8 @@ Google People API client library for Rust
 
 This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole People API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host, usable anywhere
-- High-level **commands**: `GpeopleRun` and `GpeopleRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GpeopleSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/pimalaya/io-net-std) ships one)
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/io-free/io-free): `async fn`s containing the whole People API logic, each asking [io-http](https://github.com/io-free/io-http)'s `HttpSend` of its host, usable anywhere
+- High-level **commands**: `GpeopleRun` and `GpeopleRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GpeopleSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-net-std](https://github.com/io-free/io-net-std) ships one)
 
 ## Table of contents
 
